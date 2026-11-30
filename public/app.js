@@ -1539,7 +1539,10 @@ async function api(path, options = {}) {
   const cachedPayload = !signal && !skipAuthRedirect ? readSearchApiCache(path, fetchOptions) : null;
   if (cachedPayload) return cachedPayload;
   const pageSignal = !signal && !skipAuthRedirect && state.auth ? pageRequestController.signal : null;
-  const controller = timeoutMs > 0 && !signal && !pageSignal ? new AbortController() : null;
+  const sourceSignal=signal||pageSignal;
+  const controller = timeoutMs > 0 ? new AbortController() : null;
+  const cancelRequest=()=>controller?.abort();
+  if(controller&&sourceSignal){if(sourceSignal.aborted)cancelRequest();else sourceSignal.addEventListener('abort',cancelRequest,{once:true});}
   const timeoutId = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
     const requestHeaders = {
@@ -1553,7 +1556,7 @@ async function api(path, options = {}) {
     const response = await fetch(path, {
       ...fetchOptions,
       cache: fetchOptions.cache || 'no-store',
-      signal: signal || pageSignal || controller?.signal,
+      signal: controller?.signal || sourceSignal,
       headers: requestHeaders
     });
     const payload = response.status === 204 ? {} : await response.json().catch(() => ({}));
@@ -1619,6 +1622,7 @@ async function api(path, options = {}) {
     throw error;
   } finally {
     if (timeoutId) clearTimeout(timeoutId);
+    if(controller&&sourceSignal)sourceSignal.removeEventListener('abort',cancelRequest);
   }
 }
 
@@ -26858,7 +26862,7 @@ async function renderMonitoringOlt(mode = 'olt') {
   const currentView=mode==='tickets'?'monitoringTickets':'monitoringOlt';
   if (!window.FakenetOltUI || !window.FakenetTicketContext || !window.FakenetOltRegistration || !window.FakenetOltCatalogue || !window.FakenetOltBridge || !window.FakenetOltBandwidth || !window.FakenetOltSettings || !window.FakenetOltOnuSettings) {
     if (!oltUiLoadPromise) oltUiLoadPromise = (async () => {
-      const version = 'acs-management-split-20261126-r1';
+      const version = 'olt-concurrency-20261130-r1';
       for (const path of ['/olt.css', '/ticket-context.css']) {
         const href = path + '?ui=' + version;
         if (document.querySelector(`link[href="${href}"]`)) continue;

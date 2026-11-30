@@ -9,7 +9,8 @@ export function decryptSecret(value){return value?secrets.decryptSecret(current(
 export async function withContext(data,device,operation,options={}){
   if(process.env.MIGRATION_MODE==='1'&&!(device.vendor==='zte'&&options.allowZteDevRead===true)&&!(options.rebootProbe===true&&options.allowDevRebootProbe===true))throw new Error('Mode dev terisolasi: pembacaan OLT asli dinonaktifkan');
   const interactive=options.cliInteractive===true&&['zte','hsgq'].includes(device.vendor);
-  const context={data,device,controller:new AbortController(),deadline:Date.now()+Math.min(options.timeoutMs||16000,interactive?35000:18000),requests:0,transports:options.transports||{},hiosoActionAllowed:options.hiosoActionAllowed===true,hiosoGrant:null,rebootProbe:options.rebootProbe===true,oltRebootAllowed:options.oltRebootAllowed===true,oltRebootGrant:null,ponActionAllowed:options.ponActionAllowed===true,explicitDevPonAction:options.explicitDevPonAction===true,ponGrant:null};
+  const authorized=options.registrationActionAllowed===true||options.bridgeActionAllowed===true||options.bandwidthActionAllowed===true||options.pnpActionAllowed===true||options.zteOnuActionAllowed===true||options.hsgqActionAllowed===true||options.ponActionAllowed===true;
+  const context={data,device,controller:new AbortController(),deadline:Date.now()+Math.min(options.timeoutMs||16000,interactive?35000:authorized?30000:18000),requests:0,transports:options.transports||{},beforeCliSession:typeof options.beforeCliSession==='function'?options.beforeCliSession:null,hiosoActionAllowed:options.hiosoActionAllowed===true,hiosoGrant:null,rebootProbe:options.rebootProbe===true,oltRebootAllowed:options.oltRebootAllowed===true,oltRebootGrant:null,ponActionAllowed:options.ponActionAllowed===true,explicitDevPonAction:options.explicitDevPonAction===true,ponGrant:null};
   context.pnpActionAllowed=options.pnpActionAllowed===true;context.explicitDevPnpAction=options.explicitDevPnpAction===true;context.pnpGrant=null;
   context.bandwidthActionAllowed=options.bandwidthActionAllowed===true;context.explicitDevBandwidthAction=options.explicitDevBandwidthAction===true;context.bandwidthGrant=null;
   context.registrationActionAllowed=options.registrationActionAllowed===true;context.explicitDevRegistrationAction=options.explicitDevRegistrationAction===true;context.registrationGrant=null;
@@ -17,6 +18,7 @@ export async function withContext(data,device,operation,options={}){
   context.hsgqActionAllowed=options.hsgqActionAllowed===true;context.hsgqGrant=null;
   context.zteOnuActionAllowed=options.zteOnuActionAllowed===true;context.zteOnuGrant=null;context.cliPriority=interactive;
   context.cliQueue=device.vendor==='hsgq'||options.cliQueue===true&&device.vendor==='zte';
+  context.localZteReads=device.vendor==='zte'&&options.localZteReads===true;
   const timer=setTimeout(()=>context.controller.abort(),context.deadline-Date.now());
   try{return await contexts.run(context,operation);}finally{clearTimeout(timer);context.controller.abort();}
 }

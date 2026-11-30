@@ -70,6 +70,7 @@ function registerPlan(state,config,serial,device=null){
 }
 function setupMutations(config){return[...(config.createType?['pon',`onu-type ${TYPE} gpon max-tcont 1 max-gemport 16`,'exit']:[]),...(config.policy.profiles.some(row=>row.action==='create')?['gpon',...config.policy.profiles.filter(row=>row.action==='create').map(row=>row.kind==='tcont'?`profile tcont ${row.name} type 4 maximum ${row.maximum}`:`profile traffic ${row.name} sir 0 pir ${row.pir}`),'exit']:[])];}
 function phaseCommands(spec){
+ if(spec.phase==='url-only')return require('./olt-zte-url-only').writeCommands(spec);
  if(spec.phase==='settings-onu')return require('./olt-zte-settings').writeCommands(spec);
  if(spec.phase==='acs-onu')return require('./olt-zte-acs').writeCommands(spec);
  if(spec.phase==='tr069')return require('./olt-zte-tr069').writeCommands(spec);
@@ -88,6 +89,7 @@ function serviceReadback(result,value,last=true,n=value.vlans.length){
  value.vlans.slice(0,n).forEach((vlan,i)=>{const id=i+1;if(!actual.parsed.gems.some(row=>row.id===id&&row.tcont===1&&row.downstream===value.policy.profiles[1].name)||!actual.parsed.services.some(row=>row.id===id&&row.gem===id&&row.vlan===vlan&&row.userVlan===vlan)||!actual.rows.some(row=>row.name==='FBV'+vlan&&row.gem===id&&row.vlan===vlan))fail('Pemetaan VLAN/GEM tidak sesuai');});return actual.parsed;
 }
 function authorize(spec){
+ if(spec.phase==='url-only')return require('./olt-zte-url-only').authorize(spec);
  if(spec.phase==='settings-onu')return require('./olt-zte-settings').authorize(spec);
  if(spec.phase==='acs-onu')return require('./olt-zte-acs').authorize(spec);
  if(spec.phase==='tr069')return require('./olt-zte-tr069').authorize(spec);
@@ -99,6 +101,7 @@ function authorize(spec){
  const commands=phaseCommands(spec),start=commands.indexOf('configure terminal')+1,end=commands.indexOf('end');return{...spec,commands,mutationStart:start,mutationEnd:end,used:false,submitted:false,verified:false};
 }
 function verifyStep(outputs,grant,index,prompt){
+ if(grant.phase==='url-only')return require('./olt-zte-url-only').verifyStep(outputs,grant,index,prompt);
  if(grant.phase==='settings-onu')return require('./olt-zte-settings').verifyStep(outputs,grant,index,prompt);
  if(grant.phase==='acs-onu')return require('./olt-zte-acs').verifyStep(outputs,grant,index,prompt);
  if(grant.phase==='tr069')return require('./olt-zte-tr069').verifyStep(outputs,grant,index,prompt);
@@ -113,6 +116,7 @@ function verifyStep(outputs,grant,index,prompt){
  if(index===grant.commands.length-1){verifyResult(result,grant);grant.verified=true;}
 }
 function verifyResult(result,spec){
+ if(spec.phase==='url-only')return require('./olt-zte-url-only').verifyResult(result,spec);
  if(spec.phase==='settings-onu')return require('./olt-zte-settings').verifyResult(result,spec);
  if(spec.phase==='acs-onu')return require('./olt-zte-acs').verifyResult(result,spec);
  if(spec.phase==='tr069')return require('./olt-zte-tr069').verifyResult(result,spec);
@@ -283,14 +287,16 @@ async function refreshDiscovery(data,device,actor,options={}){
  const task=(async()=>{const raw=await run(data,device,['enable','terminal length 0','show pon onu uncfg'],options);if(!raw.success)fail('Modem baru belum dapat dibaca dari OLT',503);rememberDiscovery(device,pnp.discovery(output(raw,'show pon onu uncfg')));})();
  discoveryPending.set(key,task);try{await task;}finally{discoveryPending.delete(key);}
 }
-const viewWaiters=new Map();
-async function managementOperation(data,device,actor,operation,{invalidate=true,readOnly=false}={}){
+const viewWaiters=new Map(),viewReaders=new Map();
+async function managementOperation(data,device,actor,operation,{invalidate=true,readOnly=false,localZteReads=false}={}){
  pnp.check(data,device,actor,{readOnly});
- if(readOnly&&(busy.has(device.id)||busy.size>=2)){
+ const limit=readOnly&&device.vendor==='zte'&&localZteReads===true?2:1,blocked=()=>busy.has(device.id)?!readOnly||!viewReaders.has(device.id)||(viewReaders.get(device.id)||0)>=limit:busy.size>=2;
+ if(readOnly&&blocked()){
   const count=viewWaiters.get(device.id)||0;if(count>=6)fail('Antrean pembacaan ONU penuh',429);viewWaiters.set(device.id,count+1);const deadline=Date.now()+7000;
-  try{while(busy.has(device.id)||busy.size>=2){if(Date.now()>=deadline)fail('OLT masih menyelesaikan operasi; data terakhir tetap tersedia',429);await new Promise(resolve=>setTimeout(resolve,150));pnp.check(data,device,actor,{readOnly:true});}}finally{const left=(viewWaiters.get(device.id)||1)-1;if(left)viewWaiters.set(device.id,left);else viewWaiters.delete(device.id);}
+  try{while(blocked()){if(Date.now()>=deadline)fail('OLT masih menyelesaikan operasi; data terakhir tetap tersedia',429);await new Promise(resolve=>setTimeout(resolve,150));pnp.check(data,device,actor,{readOnly:true});}}finally{const left=(viewWaiters.get(device.id)||1)-1;if(left)viewWaiters.set(device.id,left);else viewWaiters.delete(device.id);}
  }
- if(busy.has(device.id)||busy.size>=2)fail('Tunggu operasi ONU selesai',429);
- busy.add(device.id);try{return await operation();}finally{busy.delete(device.id);if(invalidate)profiles.invalidate(device);}
+ if(blocked())fail('Tunggu operasi ONU selesai',429);
+ busy.add(device.id);if(readOnly)viewReaders.set(device.id,(viewReaders.get(device.id)||0)+1);
+ try{return await operation();}finally{if(readOnly&&(viewReaders.get(device.id)||0)>1)viewReaders.set(device.id,viewReaders.get(device.id)-1);else{viewReaders.delete(device.id);busy.delete(device.id);}if(invalidate)profiles.invalidate(device);}
 }
 module.exports={TYPE,settings,jobs,publicJob,baseCommands,inspect,selection,registerPlan,phaseCommands,authorize,verifyStep,verifyResult,bySerial,unitCommands,prepare,activate,record,executeManual,processJob,tick,readState,applyExistingTr069,connection,discoveryPage,refreshDiscovery,managementOperation,isBusy:id=>busy.has(id),TTL};

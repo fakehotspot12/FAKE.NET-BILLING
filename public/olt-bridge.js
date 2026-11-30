@@ -68,7 +68,7 @@
         if (!present() || form.elements.kind.value !== kind) return;
         if ((result.kind || 'lan') !== kind) throw Error('Backend belum mendukung antarmuka ini. Muat ulang setelah pembaruan selesai.');
         updateState(result);
-        status.textContent = result.unavailableReason || 'VLAN management ' + result.protectedVlans.join(', ') + ' dilindungi.';
+        status.textContent = result.unavailableReason || (/^(?:fail|failed)$/.test(result.configState||'')?'Status OMCI gagal; perubahan manual tersedia. ':'')+'VLAN management ' + result.protectedVlans.join(', ') + ' dilindungi.';
       } catch (problem) { if (present()) { state = null; error.textContent = problem.message; status.textContent = 'Tidak ada konfigurasi yang diubah.'; } }
       finally { busy = false; if (present()) sync(); }
     };

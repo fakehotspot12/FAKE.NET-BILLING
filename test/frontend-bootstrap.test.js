@@ -14,6 +14,15 @@ function sourceFile(...segments) {
   if (['install.sh', 'deploy/bin/fakenet-billing-update'].includes(file)) return require('./helpers/install-payload').payloadSource(file);
   return fs.readFileSync(path.join(__dirname, '..', ...segments), 'utf8');
 }
+test('API timeouts remain active together with page cancellation and never replay an aborted request',async()=>{
+ const vm=require('node:vm'),source=publicSource('app.js'),body=source.slice(source.indexOf('async function api(path,'),source.indexOf('\nasync function downloadFile('));
+ for(const mode of['timeout','page','external','success']){
+  const page=new AbortController(),external=new AbortController();let calls=0;
+  const sandbox={state:{auth:{id:'user'},csrfToken:'x'},pageRequestController:page,AbortController,setTimeout,clearTimeout,searchApiUrl:()=>null,readSearchApiCache:()=>null,truthyParam:()=>false,apiRequiresCsrf:()=>false,writeSearchApiCache:()=>{},clearSearchApiCache:()=>{},recordLogDetectionEvent:()=>{},fetch:async(path,options)=>{calls++;if(mode==='success')return{ok:true,status:200,json:async()=>({ok:true})};return new Promise((resolve,reject)=>{const cancel=()=>reject(Object.assign(Error('aborted'),{name:'AbortError'}));if(options.signal.aborted)cancel();else options.signal.addEventListener('abort',cancel,{once:true});});}};
+  vm.runInNewContext(body+'\nglobalThis.callApi=api;',sandbox);const pending=sandbox.callApi('/api/monitoring/olt',{timeoutMs:15,...(mode==='external'?{signal:external.signal}:{})});
+  if(mode==='success')assert.equal((await pending).ok,true);else{const rejected=assert.rejects(pending,{name:'AbortError'});if(mode==='page')page.abort();if(mode==='external')external.abort();await rejected;}assert.equal(calls,1);
+ }
+});
 
 test('GenieACS lists omit VLAN labels without removing WAN and WiFi controls', () => {
   const app = publicSource('app.js');
@@ -93,8 +102,8 @@ test('ONU lists open the first physical PON and stay bounded to eight for every 
   assert.doesNotMatch(source, /onuSlots|focusedOnu|data-onu-focus|olt-onu-grid|olt-onu-slot/);
   assert.match(source, /device\?\.ponOverview/);
   assert.match(source, /view\.pon=ports\[0\]\?\.ponKey\|\|''/);
-  assert.match(source, /if\(!ports\.length\|\|!allPons&&!view\.pon\)\{latestDetails=null;[\s\S]*?return;\}/);
-  assert.match(source, /const allPons=view\.allPons&&crossPonStates\.has\(view\.status\)/);
+  assert.match(source, /if\(!searching&&\(!ports\.length\|\|!allPons&&!view\.pon\)\)\{latestDetails=null;[\s\S]*?return;\}/);
+  assert.match(source, /const searching=Boolean\(view\.search\.trim\(\)\),allPons=searching\|\|view\.allPons&&crossPonStates\.has\(view\.status\)/);
   assert.doesNotMatch(source, /id="oltLimit"/);
   assert.match(source, /crossPonStates\.has\(view\.status\)\?`<button[^`]+>Hasil Filter</);
   assert.match(source, /view\.deviceId=event\.target\.value;view\.pon='';view\.page=1;view\.limit=8/);

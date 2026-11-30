@@ -22,8 +22,8 @@ function normalizePppoe(source){
 }
 function setting(input){
  if(input===undefined)return null;
- if(!input||typeof input!=='object'||Array.isArray(input)||typeof input.enabled!=='boolean'||input.managementEnabled!==undefined&&typeof input.managementEnabled!=='boolean'||Object.keys(input).some(key=>!['enabled','acsUrl','managementEnabled'].includes(key)))fail('Pengaturan TR069 tidak valid',400);
- const split=input.managementEnabled===undefined?{}:{managementEnabled:input.managementEnabled};
+ if(!input||typeof input!=='object'||Array.isArray(input)||typeof input.enabled!=='boolean'||input.managementEnabled!==undefined&&typeof input.managementEnabled!=='boolean'||input.huaweiManagementEnabled!==undefined&&typeof input.huaweiManagementEnabled!=='boolean'||Object.keys(input).some(key=>!['enabled','acsUrl','managementEnabled','huaweiManagementEnabled'].includes(key)))fail('Pengaturan TR069 tidak valid',400);
+ const split={...(input.managementEnabled===undefined?{}:{managementEnabled:input.managementEnabled}),...(input.huaweiManagementEnabled===undefined?{}:{huaweiManagementEnabled:input.huaweiManagementEnabled})};
  const value=String(input.acsUrl||'').trim();if(!input.enabled&&!value)return{enabled:false,acsUrl:'',...split};
  let url;try{url=new URL(value);}catch{fail('URL ACS harus berupa HTTP atau HTTPS',400);}
  // These URLs become native CLI arguments, not server-side HTTP requests.
@@ -32,19 +32,36 @@ function setting(input){
 }
 const managementEnabled=value=>value?.managementEnabled??value?.enabled===true;
 const active=value=>value?.enabled===true||managementEnabled(value);
+function serviceRoute(state,vlan){
+ const ports=state.unit.services.filter(row=>row.vlan===vlan||row.userVlan===vlan);
+ if(ports.length!==1||ports[0].vlan!==vlan||ports[0].userVlan!==vlan)fail('Pemetaan VLAN '+vlan+' belum tunggal atau menggunakan translasi');
+ const service=ports[0],lines=state.management,mapped=lines.filter(line=>/^service\b/.test(line)&&new RegExp('\\bgemport '+service.gem+'(?: |$)|\\bvlan '+vlan+'$').test(line));
+ if(mapped.length){
+  if(mapped.length!==1||!new RegExp('^service \\S+ gemport '+service.gem+' vlan '+vlan+'$').test(mapped[0])||lines.some(line=>new RegExp('^gemport '+service.gem+' flow ').test(line)))fail('Pemetaan OMCI VLAN '+vlan+' ganda atau belum lengkap');
+  return{...service,format:'service'};
+ }
+ const gemFlows=lines.filter(line=>new RegExp('^gemport '+service.gem+' flow(?: |$)').test(line)),flow=gemFlows.length===1&&gemFlows[0].match(/^gemport \d+ flow ([1-9]\d{0,2})$/);
+ if(!flow)fail('Pemetaan OMCI VLAN '+vlan+' belum lengkap');
+ const id=Number(flow[1]),filters=lines.filter(line=>new RegExp('^flow '+id+'(?: |$)').test(line)),tags=filters.filter(line=>new RegExp('^flow '+id+' pri [0-7] vlan '+vlan+'$').test(line)),switches=filters.filter(line=>new RegExp('^flow '+id+' switch switch_[0-9]+/[0-9]+$').test(line));
+ if(tags.length!==1||filters.length!==1+switches.length||switches.length>1||!lines.includes('flow mode '+id+' tag-filter vlan-filter untag-filter discard')||lines.filter(line=>new RegExp('^flow mode '+id+'(?: |$)').test(line)).length!==1||lines.filter(line=>new RegExp('^gemport \\d+ flow '+id+'$').test(line)).length!==1||lines.filter(line=>new RegExp('^flow \\d+ pri [0-7] vlan '+vlan+'$').test(line)).length!==1)fail('Pemetaan flow VLAN '+vlan+' belum tunggal');
+ const veips=lines.map(line=>line.match(/^switchport-bind (switch_[0-9]+\/[0-9]+) veip ([1-9]\d{0,2})$/)).filter(Boolean),own=switches.length?veips.filter(row=>row[1]===switches[0].split(' ')[3]):veips;
+ if(own.length!==1||Number(own[0][2])>state.capabilities.veips)fail('Binding VEIP flow VLAN '+vlan+' belum tunggal');
+ return{...service,format:'flow',flowId:id,veipId:Number(own[0][2]),switchName:own[0][1],priority:Number(tags[0].split(' ')[3])};
+}
 function existingTr069(state,config,options={}){
  const rows=state.management.filter(line=>/^tr069-mgmt\b/.test(line)),match=rows.length===1&&rows[0].match(/^tr069-mgmt (\d+) state (unlock|lock) tag pri ([0-7]) vlan (\d+) acs (\S+)$/);
  if(!rows.length){
-  const dedicated=plan(state,{...config,managementEnabled:true},options);
-  if(dedicated.writes.length!==1||!dedicated.writes[0].startsWith('tr069-mgmt '))fail('Jalur TR069 existing belum terbaca. Siapkan IP Host manajemen atau periksa layanan gabungan dahulu.');
-  return{vlan:100,veipId:dedicated.veipId,gemId:dedicated.gemId,servicePortId:dedicated.servicePortId,before:null,after:dedicated.writes[0],writes:dedicated.writes};
+  let service;try{service=serviceRoute(state,100);}catch{fail('Jalur TR069 existing belum terbaca. Periksa layanan VLAN100 atau layanan gabungan dahulu.');}
+  if(state.capabilities.veips<1)fail('VEIP untuk URL TR069 belum tersedia');
+  const veip=service.veipId||1,priority=service.priority||0,after=`tr069-mgmt ${veip} state unlock tag pri ${priority} vlan 100 acs ${config.acsUrl}`;
+  return{vlan:100,veipId:veip,gemId:service.gem,servicePortId:service.id,before:null,after,writes:[after]};
  }
  if(!match||Number(match[1])<1||Number(match[1])>state.capabilities.veips||Number(match[4])<1||Number(match[4])>4094)fail('Jalur TR069 existing belum tunggal atau belum terbaca. VLAN dan IP Host tidak dibuat otomatis.');
- const service=state.unit.services.filter(row=>row.vlan===Number(match[4])&&row.userVlan===Number(match[4]));
- if(service.length!==1||!state.management.some(line=>new RegExp('^service \\S+ gemport '+service[0].gem+' vlan '+match[4]+'$').test(line)))fail('Jalur layanan TR069 existing belum terverifikasi; layanan gabungan tidak diubah.');
+ const service=serviceRoute(state,Number(match[4]));
+ if(service.veipId&&service.veipId!==Number(match[1]))fail('Indeks TR069 tidak cocok dengan VEIP flow existing');
  if(setting({enabled:true,acsUrl:match[5]}).acsUrl!==config.acsUrl&&options.allowAcsReplace!==true)fail('ACS existing berbeda; URL tidak dialihkan otomatis.');
  const after=`tr069-mgmt ${match[1]} state unlock tag pri ${match[3]} vlan ${match[4]} acs ${config.acsUrl}`;
- return{vlan:Number(match[4]),veipId:Number(match[1]),gemId:service[0].gem,servicePortId:service[0].id,before:rows[0],after,writes:after===rows[0]?[]:[after]};
+ return{vlan:Number(match[4]),veipId:Number(match[1]),gemId:service.gem,servicePortId:service.id,before:rows[0],after,writes:after===rows[0]?[]:[after]};
 }
 function lines(text,header){
  const raw=String(text||'').replace(/\r/g,'').split('\n'),start=raw.findIndex(line=>line.trim()===header);
@@ -61,7 +78,8 @@ function hostRows(text){
   for(const[key,labels]of Object.entries({mask:['Current mask','Current subnet mask','Subnet mask'],gateway:['Current gateway','Current default gateway','Gateway'],dns1:['Current primary DNS','Current primary DNS server','Primary DNS'],dns2:['Current secondary DNS','Current secondary DNS server','Secondary DNS']})){
    const found=labels.map(field).find(value=>net.isIP(value)===4);if(found)extra[key]=found;
   }
-  return{id,dhcp,ip,configuredIp,...extra};});
+  const mac=field('MAC address')?.replace(/[^a-f0-9]/gi,'').toUpperCase();
+  return{id,dhcp,ip,configuredIp,...extra,...(/^[A-F0-9]{12}$/.test(mac||'')&&!/^0{12}$/.test(mac)?{mac}:{})};});
  if(new Set(rows.map(row=>row.id)).size!==rows.length)fail('IP Host terdeteksi ganda');return rows;
 }
 function managementLines(text,header){
@@ -77,17 +95,17 @@ function managementLines(text,header){
   if(!fields||id<1||id>255||Object.keys(fields).some(key=>Object.hasOwn(group,key)))fail('Parameter WAN TR069 ambigu');
   groups.set(id,{...group,...fields});
  }
- for(const[id,group]of groups){if(!group.state||!group.acs||group.vlan===undefined)fail('Parameter WAN TR069 existing belum lengkap');const url=setting({enabled:true,acsUrl:group.acs}).acsUrl;other.push(`tr069-mgmt ${id} state ${group.state} tag pri ${group.priority} vlan ${group.vlan} acs ${url}`);}
+ for(const[id,group]of groups){if(group.acs&&!group.state&&group.vlan===undefined){other.push(`tr069-mgmt ${id} acs ${setting({enabled:true,acsUrl:group.acs}).acsUrl}`);continue;}if(!group.state||!group.acs||group.vlan===undefined)fail('Parameter WAN TR069 existing belum lengkap');const url=setting({enabled:true,acsUrl:group.acs}).acsUrl;other.push(`tr069-mgmt ${id} state ${group.state} tag pri ${group.priority} vlan ${group.vlan} acs ${url}`);}
  return normalizePppoe(other);
 }
 function commands(value){
  if(!profiles.address(value.address)||!/^[A-Z0-9]{12}$/.test(value.serialNumber)||!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(value.type))fail('Identitas ONU TR069 tidak valid',400);
  const iface='gpon-onu_'+value.address;return['enable','terminal length 0','show version-running','show gpon onu by sn '+value.serialNumber,...require('./olt-zte-registration').unitCommands(value),'show onu running config '+iface,'show gpon remote-onu ip-host '+iface,...(value.tr069&&!managementEnabled(value.tr069)?[]:['show vlan 100'])];
 }
-function inspect(result,value,last=false){
+function inspect(result,value,last=false,options={}){
  const get=command=>{const rows=(result.outputs||[]).filter(row=>row.command===command);if(!rows.length||!last&&rows.length!==1)fail('Respons TR069 terpotong',503);return rows[last?rows.length-1:0].stdout;};
  const registration=require('./olt-zte-registration'),iface='gpon-onu_'+value.address,unit=profiles.parseOnu({success:true,outputs:registration.unitCommands(value).map(command=>({command,stdout:get(command)}))},value.address);profiles.verifySerial(unit,value.serialNumber);
- const positions=registration.bySerial(get('show gpon onu by sn '+value.serialNumber),value.serialNumber);if(positions.length!==1||positions[0]!==value.address||unit.type!==value.type)fail('SN, posisi atau tipe ONU berubah; baca ulang sebelum mengubah TR069');if(unit.status.toLowerCase()!=='working')fail('ONU belum online/working; perubahan TR069 ditahan');if(unit.configState.toLowerCase()!=='success')fail('OLT melaporkan Config state '+(unit.configState||'belum terbaca')+'; periksa sinkronisasi OMCI sebelum mengubah TR069');
+ const positions=registration.bySerial(get('show gpon onu by sn '+value.serialNumber),value.serialNumber);if(positions.length!==1||positions[0]!==value.address||unit.type!==value.type)fail('SN, posisi atau tipe ONU berubah; baca ulang sebelum mengubah TR069');if(unit.status.toLowerCase()!=='working')fail('ONU belum online/working; perubahan TR069 ditahan');if(unit.configState.toLowerCase()!=='success'&&!(options.manualSettings===true&&/^(?:fail|failed)$/i.test(unit.configState)))fail('OLT melaporkan Config state '+(unit.configState||'belum terbaca')+'; periksa sinkronisasi OMCI sebelum mengubah TR069');
  const version=String(get('show version-running'));if(!/\bMVR\s+V2\.1\.0\b/.test(version)||/\bMVR\s+(?!V2\.1\.0\b)\S+/.test(version))fail('TR069 pada firmware ini belum terverifikasi');
  if(commands(value).includes('show vlan 100')&&!/^vlanid\s*:100\s*$/m.test(String(get('show vlan 100')).replace(/\r/g,'')))fail('VLAN100 belum tersedia; tidak dibuat otomatis');
  const management=managementLines(get('show onu running config '+iface),'pon-onu-mng '+iface),interfaceLines=lines(get('show running-config interface '+iface),'interface '+iface),hosts=hostRows(get('show gpon remote-onu ip-host '+iface));
@@ -158,4 +176,4 @@ function verifyStep(outputs,grant,index,prompt){
  if(index>=grant.mutationStart&&index<grant.mutationEnd&&/%Code|(?:^|\n)\s*%|\b(?:invalid|error|failed|failure)\b/i.test(outputs.at(-1)?.stdout||''))fail('OLT menolak konfigurasi TR069');
  if(index===grant.commands.length-1){verifyResult({outputs},grant);grant.verified=true;}
 }
-module.exports={setting,managementEnabled,active,existingTr069,commands,inspect,plan,proof,writeCommands,authorize,verifyStep,verifyResult,hostRows,MANAGED_HOST_LIMIT,pppoeConfig,pppoeLine,normalizePppoe,lines,managementLines};
+module.exports={setting,managementEnabled,active,existingTr069,serviceRoute,commands,inspect,plan,proof,writeCommands,authorize,verifyStep,verifyResult,hostRows,MANAGED_HOST_LIMIT,pppoeConfig,pppoeLine,normalizePppoe,lines,managementLines};

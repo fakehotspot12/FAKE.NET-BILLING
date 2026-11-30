@@ -6,6 +6,16 @@ const olt = require('../src/olt-monitor');
 const auth = require('../src/auth');
 const secrets = require('../src/secure-secrets');
 const {createDefaultStore,ensureShape} = require('../src/store');
+test('all vendor snapshots share one bounded cache lookup per connection without device polling',async t=>{
+ const redis=require('../src/redis-cache');let calls=0;
+ t.mock.method(redis,'enabled',()=>true);t.mock.method(redis,'get',async()=>{calls++;await new Promise(resolve=>setTimeout(resolve,10));return JSON.stringify({causeSchema:2,status:'online',checkedAt:new Date().toISOString(),onus:[],ports:[]});});
+ for(const vendor of['cdata','zte','hsgq','hioso','vsol','bdcom']){const device={id:'shared-cache-'+vendor,host:'192.0.2.25',vendor,port:161,communityEnc:'test'},before=calls,values=await Promise.all(Array.from({length:12},()=>olt.snapshotFor(device)));assert.equal(calls,before+1);assert(values.every(value=>value===values[0]));await olt.snapshotFor(device);assert.equal(calls,before+1);await olt.snapshotFor({...device,communityEnc:'rotated'});assert.equal(calls,before+2);}
+});
+test('failed cache lookups release pending work and allow a later retry',async t=>{
+ const redis=require('../src/redis-cache'),device={id:'cache-failure-retry',host:'192.0.2.27',vendor:'hioso',port:161};let calls=0;
+ t.mock.method(redis,'enabled',()=>true);t.mock.method(redis,'get',async()=>{calls++;await new Promise(resolve=>setTimeout(resolve,5));if(calls===1)throw Error('temporary Redis error');return JSON.stringify({causeSchema:2,status:'online',onus:[],ports:[]});});
+ assert.deepEqual(await Promise.all([olt.snapshotFor(device),olt.snapshotFor(device)]),[null,null]);assert.equal(calls,1);assert((await olt.snapshotFor(device)).onus);assert.equal(calls,2);
+});
 test('OLT capability notes and rotating RX coverage are neutral while real collection warnings stay visible',()=>{
  const data=createDefaultStore(),device=olt.validateDevice(data,{name:'Unit',vendor:'zte',host:'192.0.2.1',community:'Unit'}),snapshot={warnings:['RX ONU dibaca bergiliran per PON; 7 / 8 nilai tersedia. Nilai tidak tersedia tidak dihitung sebagai 0 dBm.','Aksi tulis vendor yang belum terverifikasi tetap terkunci. Pemeriksaan reboot berlaku pada inventory ONU valid; tiket otomatis hanya untuk LOS dengan penyebab terverifikasi.','Data name belum tersedia'],error:'SNMP belum merespons'};
  const value=olt.publicDevice(device,snapshot);assert.deepEqual(value.notices,['RX tersedia: 7 / 8 ONU.']);assert.deepEqual(value.warnings,['Data name belum tersedia']);assert.equal(value.error,snapshot.error);assert.equal(snapshot.warnings.length,3);assert(!value.onuDeleteAvailable);
@@ -185,8 +195,19 @@ test('fault filters span cached PONs on the selected OLT with eight rows per pag
   const selected=await olt.onuPage(data,[device,foreign],{oltId:device.id,status,pon:'0/0/3',limit:8});assert.equal(selected.total,4);assert(selected.onus.every(row=>row.ponKey==='0/0/3'));
   assert.equal(first.filteredTotal,12);assert.deepEqual(first.ports.filter(row=>row.kind==='pon').map(row=>row.filteredTotal),[4,4,4]);assert.equal(selected.filteredTotal,12);
  }
- snapshot.onus[0].name='Unique match';const searched=await olt.onuPage(data,[device],{oltId:device.id,status:'los',search:'unique match',pon:'0/0/3'});assert.equal(searched.total,0);assert.equal(searched.filteredTotal,1);assert.deepEqual(searched.ports.map(row=>row.filteredTotal),[1,0,0]);
+ snapshot.onus[0].name='Unique match';const searched=await olt.onuPage(data,[device],{oltId:device.id,status:'los',search:'unique match',pon:'0/0/3'});assert.equal(searched.total,1);assert.equal(searched.onus[0].ponKey,'0/0/1');assert.equal(searched.filteredTotal,1);assert.deepEqual(searched.ports.map(row=>row.filteredTotal),[1,0,0]);
  assert.equal(reads,baseline);assert.equal(JSON.stringify(data),before);
+});
+test('selected OLT search ignores the last PON, keeps eight-row paging and never reads another OLT',async()=>{
+ const data=createDefaultStore(),device=olt.validateDevice(data,{name:'Search OLT',host:'192.0.2.231',community:'unit'});data.oltDevices=[device];let reads=0;await olt.poll(data,device,async(_,name)=>{reads++;return tables()[name]||[];});const snapshot=await olt.snapshotFor(device),sample=snapshot.onus[0];
+ snapshot.onus=[1,2,3].flatMap(pon=>Array.from({length:4},(_,i)=>({...sample,id:String(pon*100+i),ponKey:'0/0/'+pon,serialNumber:'HWTC'+String(pon*100+i).padStart(8,'0'),name:'Nama Sama '+pon+' '+i,status:'online',condition:'online'})));snapshot.summary=olt.summarizeOnus(snapshot.onus);snapshot.ports=[1,2,3].map(pon=>({kind:'pon',ponKey:'0/0/'+pon,name:'PON '+pon}));const before=reads,foreign={id:'foreign',get vendor(){throw Error('Other OLT read');}};
+ const first=await olt.onuPage(data,[device,foreign],{oltId:device.id,pon:'0/0/3',search:' nama sama '}),second=await olt.onuPage(data,[device,foreign],{oltId:device.id,pon:'0/0/3',search:'nama sama',page:2});assert.equal(first.total,12);assert.equal(first.onus.length,8);assert.equal(second.onus.length,4);assert.equal(first.pages,2);assert.equal(new Set([...first.onus,...second.onus].map(row=>row.ponKey)).size,3);assert.equal(reads,before);
+ const cleared=await olt.onuPage(data,[device,foreign],{oltId:device.id,pon:'0/0/3',search:' '});assert.equal(cleared.total,4);assert(cleared.onus.every(row=>row.ponKey==='0/0/3'));
+});
+test('selected OLT searches canonical GPON serial and formatted EPON MAC without native collection',async()=>{
+ const data=createDefaultStore(),device=olt.validateDevice(data,{name:'Identity Search',host:'192.0.2.232',community:'unit'});data.oltDevices=[device];await olt.poll(data,device,async(_,name)=>tables()[name]||[]);const snapshot=await olt.snapshotFor(device),sample=snapshot.onus[0];snapshot.onus=[{...sample,id:'501',ponKey:'0/0/1',serialNumber:'HWTCAABBCCDD'},{...sample,id:'502',ponKey:'0/0/2',serialNumber:'AABBCCDDEEFF'}];
+ for(const[search,sn]of[['48575443aabbccdd','HWTCAABBCCDD'],['aa:bb:cc:dd:ee:ff','AABBCCDDEEFF'],['aabb.ccdd.eeff','AABBCCDDEEFF']]){const result=await olt.onuPage(data,[device],{oltId:device.id,pon:'0/0/3',search});assert.equal(result.total,1);assert.equal(result.onus[0].serialNumber,sn);}
+ await assert.rejects(olt.onuPage(data,[device],{oltId:device.id,search:'na\u0000ma'}),{status:400});
 });
 test('unselected OLT never reads cache or projects customer details, and pagination enriches only shown rows',async()=>{
  const data=createDefaultStore(),device=olt.validateDevice(data,{name:'Selected OLT',host:'192.0.2.130',community:'unit'});data.oltDevices=[device];await olt.poll(data,device,async(_,name)=>tables()[name]||[]);const snapshot=await olt.snapshotFor(device),hidden={id:'other',nasId:'other',get vendor(){throw Error('Unselected cache accessed');}},customer={id:'private',get name(){throw Error('Unshown ONU projected');}};data.customers=[customer];

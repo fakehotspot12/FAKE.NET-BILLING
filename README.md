@@ -436,6 +436,23 @@ polling background atau memakai SNMP SET.
 
 ## Monitoring OLT CDATA
 
+### Respons Dan Cache
+
+Daftar ONU seluruh vendor menggunakan snapshot bersama di memori/Redis, dengan
+pagination delapan ONU dan pencarian di seluruh PON pada OLT terpilih. Pergantian
+halaman tidak memicu pembacaan seluruh perangkat; waktu sampel tetap ditampilkan.
+Permintaan cache bersamaan digabung dan dibatasi, termasuk setelah restart.
+
+Pengaturan ONU ZTE menggunakan maksimal dua sesi untuk daftar perintah baca yang
+diizinkan. Cache tampilan berlaku 15 detik; kegagalan atau respons lebih dari enam
+detik mengembalikan pembacaan baru dan antrean ke satu sesi selama satu menit.
+Vendor lain tetap memakai transport terverifikasi masing-masing, bukan dipaksa
+memakai perintah ZTE. Jalur VPN tidak dianggap lokal hanya karena memakai IP privat.
+Simpan, hapus, reboot dan terminal tetap eksklusif, memeriksa SN/posisi/izin terbaru
+dan tidak mengulang aksi ambigu. Data lama saat gangguan hanya boleh ditampilkan
+sebagai baca-saja; bukan bukti konfigurasi terkini. Pembacaan pertama tetap
+bergantung pada respons perangkat dan jaringan.
+
 - Menu **Monitoring > OLT** menyediakan tambah/edit OLT secara manual: nama,
   IP manajemen, port, community SNMP baca, NAS, dan koordinat opsional.
 - Tahap awal mendukung CDATA GPON dengan MIB enterprise `17409`. Monitoring dasar

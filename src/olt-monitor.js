@@ -28,6 +28,7 @@ const CACHE_MS = 180000;
 const MAX_DEVICES = 32;
 const MAX_ONUS = 8192;
 const cache = new Map();
+const snapshotPending = new Map();
 const pending = new Map();
 const lastAttempt = new Map();
 const refreshTimes = new Map();
@@ -35,6 +36,7 @@ const refreshQueue = new Map();
 const diagnosticPending = new Set(),diagnosticTimes = new Map();
 const causePositions = new WeakMap();
 const saveTimes = new Map();
+const onuSearchIndexes = new WeakMap();
 function remember(map, key, value) {
   map.set(key, value);
   while (map.size > MAX_DEVICES * 2) map.delete(map.keys().next().value);
@@ -239,6 +241,7 @@ function validateDevice(data, payload = {}, previous = {}) {
     device.onuAcs=require('./olt-acs-policy').normalize(payload.onuAcs);
   }
   if (deviceRows(data).some(row => row.id !== device.id && row.host === host && row.port === device.port)) throw new Error('Alamat dan port OLT sudah terdaftar');
+  if(device.enabled&&device.cliEnabled&&deviceRows(data).some(row=>row.id!==device.id&&row.enabled!==false&&row.cliEnabled&&String(row.host).toLowerCase()===String(host).toLowerCase()&&(row.cliProtocol||'telnet')===device.cliProtocol&&Number(row.cliPort||23)===device.cliPort))throw new Error('Koneksi CLI OLT sudah terdaftar. Gunakan satu integrasi untuk alamat dan port CLI yang sama.');
   if (!previous.id && deviceRows(data).length >= MAX_DEVICES) throw new Error('Batas awal monitoring 32 OLT');
   return device;
 }
@@ -277,10 +280,15 @@ async function snapshotFor(device) {
   if(process.env.MIGRATION_MODE==='1'&&/^demo-olt-\d{1,2}$/.test(device.id)&&device.demoSnapshot?.simulated===true&&Array.isArray(device.demoSnapshot.onus)&&device.demoSnapshot.onus.length<=128)return device.demoSnapshot;
   const key = cacheKey(device);
   if (cache.has(key)) return cache.get(key);
-  if (redis.enabled()) {
-    try { const raw = await redis.get(key); if (raw && raw.length <= 4 * 1024 * 1024) { const value = JSON.parse(raw); if (value && (Array.isArray(value.onus) || (value.status === 'unreachable' && value.onus === undefined && Number.isFinite(Date.parse(value.checkedAt))))){if(Array.isArray(value.onus)&&value.causeSchema!==2){const counts=new Map();for(const row of value.onus)counts.set(row.serialNumber,(counts.get(row.serialNumber)||0)+1);value.onus=value.onus.map(row=>counts.get(row.serialNumber)>1?{...row,downCause:'',causeKnown:false}:row);value.ports=Array.isArray(value.ports)?value.ports:[];applyCauses(value,preservedCauses(value.onus));value.pendingRefresh=true;}return remember(cache, key, value);} } } catch {}
-  }
-  return null;
+  if (!redis.enabled()) return null;
+  if (snapshotPending.has(key)) return snapshotPending.get(key);
+  if (snapshotPending.size >= MAX_DEVICES * 2) return null;
+  const task=(async()=>{
+    try { const raw = await redis.get(key); if(cache.has(key))return cache.get(key); if (raw && raw.length <= 4 * 1024 * 1024) { const value = JSON.parse(raw); if (value && (Array.isArray(value.onus) || (value.status === 'unreachable' && value.onus === undefined && Number.isFinite(Date.parse(value.checkedAt))))){if(Array.isArray(value.onus)&&value.causeSchema!==2){const counts=new Map();for(const row of value.onus)counts.set(row.serialNumber,(counts.get(row.serialNumber)||0)+1);value.onus=value.onus.map(row=>counts.get(row.serialNumber)>1?{...row,downCause:'',causeKnown:false}:row);value.ports=Array.isArray(value.ports)?value.ports:[];applyCauses(value,preservedCauses(value.onus));value.pendingRefresh=true;}return remember(cache, key, value);} } } catch {}
+    return cache.get(key)||null;
+  })();
+  snapshotPending.set(key,task);
+  try{return await task;}finally{snapshotPending.delete(key);}
 }
 async function executeTable(target, name, oid) {
   if(name==='system'&&target.vendor==='zte')return readSystemIdentity(target);
@@ -355,11 +363,13 @@ function parseCauseRows(stdout = '') {
 }
 async function onuPage(data, devices, options = {}, management = false) {
   const limit = [8,10,16,25,32,50,64,100].includes(Number(options.limit)) ? Number(options.limit) : 8;
+  const search=String(options.search||'').trim().slice(0,100).toLocaleLowerCase('id-ID'),serialNeedle=(normalizeSerial(search)||search.replace(/[^A-Za-z0-9]/g,'')).toUpperCase();
+  if(/[\x00-\x1f\x7f]/.test(search))throw Object.assign(Error('Pencarian tidak valid'),{status:400});
   const candidates=devices.filter(device=>(!options.nasId||options.nasId==='all'||options.nasId===device.nasId));
   const explicit=options.oltId&&options.oltId!=='all',device=explicit?candidates.find(row=>row.id===options.oltId):candidates.length===1?candidates[0]:null;
   if(!device)return{device:null,devices:[],ports:[],summary:null,onus:[],total:0,page:1,pages:1,limit,selectionRequired:!explicit&&candidates.length>1};
   let snapshot=await snapshotFor(device),statusRead=null;
-  if(device.vendor==='zte'&&device.cliEnabled&&!/^demo-olt-/.test(device.id)&&options.live==='1'&&(options.livePon||options.pon)){
+  if(!search&&device.vendor==='zte'&&device.cliEnabled&&!/^demo-olt-/.test(device.id)&&options.live==='1'&&(options.livePon||options.pon)){
     const key=require('./olt-pon').ponKey(options.livePon||options.pon);
     if((snapshot?.ports||[]).some(row=>row.ponKey===key)){
       const inventory=require('./olt-zte-inventory'),value=await inventory.readStatus(data,device,key,{allowZteDevRead:process.env.MIGRATION_MODE==='1'});
@@ -369,12 +379,11 @@ async function onuPage(data, devices, options = {}, management = false) {
     }
   }
   const publicRow=publicDevice(device,snapshot,{management});
-  const search = String(options.search || '').slice(0,100).toLowerCase();
   const raw=(snapshot?.onus||[]).filter(row=>matchesState(row,options.status));
   // Count the same cached status/search matches before selecting a PON or page.
-  const matches=search?linkedOnus(data,device,raw,snapshot).filter(row=>[row.name,row.serialNumber,row.model,row.customerName,row.customerUsername,row.fiberPointName,device.name,row.downCause].some(value=>String(value||'').toLowerCase().includes(search))):raw;
+  const matches=search?linkedOnus(data,device,raw,snapshot).filter(row=>[row.name,row.serialNumber,row.model,row.customerName,row.customerUsername,row.fiberPointName,device.name,row.downCause].some(value=>String(value||'').toLocaleLowerCase('id-ID').includes(search))||serialNeedle.length>=2&&String(row.serialNumber||'').replace(/[^A-Za-z0-9]/g,'').toUpperCase().includes(serialNeedle)):raw;
   const ponCounts=new Map();for(const row of matches)ponCounts.set(row.ponKey,(ponCounts.get(row.ponKey)||0)+1);
-  const filtered=options.pon?matches.filter(row=>row.ponKey===options.pon):matches;
+  const filtered=options.pon&&!search?matches.filter(row=>row.ponKey===options.pon):matches;
   const pages = Math.max(1,Math.ceil(filtered.length/limit));
   const page = Math.max(1,Math.min(pages,parseInt(options.page,10)||1));
   const selected=filtered.slice((page-1)*limit,page*limit);let rows=search?selected:linkedOnus(data,device,selected,snapshot);
@@ -385,6 +394,38 @@ async function onuPage(data, devices, options = {}, management = false) {
   }
   rows=require('./onu-model').enrichPage(data,device,require('./olt-zte-catalogue').identifyOnus(data,device,rows));
   return { device:publicRow,devices:[publicRow],ports:require('./olt-pon').decorate(data,device,snapshot?.ports||[]).map(row=>({...row,filteredTotal:ponCounts.get(row.ponKey)||0,oltId:device.id,oltName:device.name})),summary:publicRow.inventoryAvailable!==false?publicRow.summary:null,onus:rows.map(row=>({...row,oltId:device.id,oltName:device.name})),filteredTotal:matches.length,total:filtered.length,page,pages,limit,selectionRequired:false,...(statusRead?{statusRead}:{}) };
+}
+async function searchOnus(data,user,options={},helpers={}){
+  if(user?.active===false||!require('./auth').hasPermission(user,'olt:read'))throw Object.assign(Error('Tidak memiliki izin melihat OLT'),{status:403});
+  const search=typeof options.search==='string'?options.search.trim().slice(0,100):'',limit=8;
+  if(/[\x00-\x1f\x7f]/.test(search))throw Object.assign(Error('Pencarian tidak valid'),{status:400});
+  if(search.length<2)return{onus:[],total:0,page:1,pages:1,limit,minimumLength:2,searchedDevices:0,unavailableDevices:0};
+  const devices=visibleDevices(data,user).filter(device=>!options.nasId||options.nasId==='all'||device.nasId===options.nasId).slice(0,MAX_DEVICES),now=helpers.now??Date.now(),needle=search.toLocaleLowerCase('id-ID'),serialNeedle=(normalizeSerial(search)||search.replace(/[^A-Za-z0-9]/g,'')).toUpperCase(),matches=[];
+  let indexes=onuSearchIndexes.get(data);if(!indexes){indexes=new Map();onuSearchIndexes.set(data,indexes);}
+  const identityVersion=autoIdentity.cacheVersion(data);let searchedDevices=0,unavailableDevices=0;
+  for(const device of devices){
+    const snapshot=await(helpers.snapshotFor||snapshotFor)(device);
+    if(!Array.isArray(snapshot?.onus)||snapshot.onus.length>MAX_ONUS){unavailableDevices++;continue;}
+    searchedDevices++;
+    const key=JSON.stringify([device.id,fingerprint(device),device.updatedAt,identityVersion]),old=indexes.get(device.id);let index;
+    if(old&&old.key===key&&old.snapshot===snapshot&&now-old.at>=0&&now-old.at<5000)index=old.rows;
+    else{
+      const observedAt=snapshot.lastSuccessAt||snapshot.checkedAt||'',checkedAt=Number.isFinite(Date.parse(observedAt))?new Date(observedAt).toISOString():'',stale=Boolean(device.enabled===false||snapshot.inventoryAvailable===false||snapshot.stale||snapshot.pendingRefresh||snapshot.status!=='online'||!checkedAt||now-Date.parse(checkedAt)>CACHE_MS*2);
+      index=linkedOnus(data,device,snapshot.onus,snapshot).flatMap(onu=>{
+        const position=actionPosition(device,onu.id);if(!position||!onu.serialNumber)return[];
+        const row={id:String(onu.id),serialNumber:String(onu.serialNumber).slice(0,32),name:onu.customerName||onu.name||'',description:onu.name||'',username:onu.customerUsername||'',oltId:device.id,oltName:device.name,ponKey:position.ponKey,onuId:position.onuId,status:onu.status,condition:onu.condition||onu.status,identityAmbiguous:onu.identityAmbiguous===true,stale,checkedAt};
+        return[{row,text:[row.name,row.description,row.username,row.serialNumber].map(value=>String(value).toLocaleLowerCase('id-ID')),serial:row.serialNumber.replace(/[^A-Za-z0-9]/g,'').toUpperCase()}];
+      });
+      indexes.set(device.id,{key,snapshot,at:now,rows:index});while(indexes.size>MAX_DEVICES)indexes.delete(indexes.keys().next().value);
+    }
+    for(const item of index){
+      if(!item.text.some(value=>value.includes(needle))&&!(serialNeedle.length>=2&&item.serial.includes(serialNeedle)))continue;
+      const rank=item.serial===serialNeedle?0:item.text[0]===needle?1:item.serial.startsWith(serialNeedle)||item.text[0].startsWith(needle)?2:3;matches.push({row:item.row,rank});
+    }
+  }
+  matches.sort((a,b)=>a.rank-b.rank||a.row.name.localeCompare(b.row.name,'id')||a.row.oltName.localeCompare(b.row.oltName,'id')||a.row.ponKey.localeCompare(b.row.ponKey,'en',{numeric:true})||Number(a.row.onuId)-Number(b.row.onuId));
+  const pages=Math.max(1,Math.ceil(matches.length/limit)),page=Math.max(1,Math.min(pages,parseInt(options.page,10)||1));
+  return{onus:matches.slice((page-1)*limit,page*limit).map(item=>({...item.row})),total:matches.length,page,pages,limit,searchedDevices,unavailableDevices};
 }
 async function liveSerial(data,device,onu) {
   const address=net.isIP(device.host)===6?`udp6:[${device.host}]:${device.port}`:`${device.host}:${device.port}`;
@@ -846,6 +887,6 @@ function pruneTickets(rows) {
 }
 
 module.exports = { OIDS, CACHE_MS, MAX_DEVICES, parseRows, normalizeSerial, normalizeSnapshot, position, optical, validateDevice, readSystemIdentity,
-  classifyCause, summarizeOnus, applyCauses, matchesState, lastOnlineAt, lastOptical, preserveLastOnline, parseCauseRows, onuPage, removeOnu, rebootOnu, renameOnu, readOnuDescription, readRemovalState,
+  classifyCause, summarizeOnus, applyCauses, matchesState, lastOnlineAt, lastOptical, preserveLastOnline, parseCauseRows, onuPage, searchOnus, removeOnu, rebootOnu, renameOnu, readOnuDescription, readRemovalState,
   deviceRows, publicDevice, snapshotFor, collect, poll, pollNext,pollResources,resourcePage, requestRefresh, requestRefreshAll, testConnection, saveConfig, visibleDevices, mappingNodes, linkCustomer, linkedOnus,actionPosition,
   saveTicket, pruneTickets, ticketMessage, TICKET_STATUSES, losTicketPlan, applyLosTicketPlan, TICKET_SCOPE_LABELS, claimTicket, progressTicket, requireTicketEditor, ticketTemplates, validateTicketTemplates, renderTicketTemplate };

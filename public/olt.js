@@ -224,11 +224,15 @@
     const devices=payload.devices.filter(row=>!view.nasId||row.nasId===view.nasId);
     if(!devices.length){latestDetails=null;$('oltContent').innerHTML='<div class="olt-state">Belum ada OLT pada filter ini.</div>';return;}
     if(!devices.some(row=>row.id===view.deviceId)){view.deviceId=devices[0].id;view.pon='';view.page=1;}
-    $('oltContent').innerHTML=`<div class="olt-detail-head"><div class="olt-actions">${button('summary','','Kembali ke Ringkasan','back')}<strong>Daftar ONU</strong></div></div><div class="olt-toolbar"><label>OLT<select id="oltSelected">${devices.map(row=>`<option value="${esc(row.id)}" ${row.id===view.deviceId?'selected':''}>${esc(row.name)}</option>`).join('')}</select></label><label>Status<select id="oltStatus">${[['','Semua status'],...states.slice(1).map(([key,label])=>[key,label]),['offline','Semua Offline'],['unknown','Belum terbaca']].map(([key,label])=>`<option value="${key}" ${view.status===key?'selected':''}>${label}</option>`).join('')}</select></label><label class="olt-search">Cari<input id="oltSearch" type="search" value="${esc(view.search)}" maxlength="100" placeholder="Nama / serial / pelanggan" autocomplete="off"></label></div><div class="olt-ports" id="oltPorts"></div><div id="oltOnuResults"></div>`;
+    $('oltContent').innerHTML=`<div class="olt-detail-head"><div class="olt-actions">${button('summary','','Kembali ke Ringkasan','back')}<strong>Daftar ONU</strong></div></div><div class="olt-toolbar"><label>OLT<select id="oltSelected">${devices.map(row=>`<option value="${esc(row.id)}" ${row.id===view.deviceId?'selected':''}>${esc(row.name)}</option>`).join('')}</select></label><label>Status<select id="oltStatus">${[['','Semua status'],...states.slice(1).map(([key,label])=>[key,label]),['offline','Semua Offline'],['unknown','Belum terbaca']].map(([key,label])=>`<option value="${key}" ${view.status===key?'selected':''}>${label}</option>`).join('')}</select></label><label class="olt-search" for="oltSearch">Cari ONU<div class="olt-global-input"><input id="oltSearch" type="search" value="${esc(view.search)}" maxlength="100" placeholder="Nama pelanggan / SN / MAC" autocomplete="off" enterkeyhint="search" aria-controls="oltOnuResults"><button type="button" id="oltSearchClear" class="olt-icon" title="Hapus pencarian" aria-label="Hapus pencarian" ${view.search?'':'hidden'}>&times;</button></div></label></div><div class="olt-ports" id="oltPorts"></div><div id="oltOnuResults"></div>`;
     const deviceActions=document.createElement('div');deviceActions.id='oltSelectedActions';deviceActions.className='olt-actions olt-selected-actions';deviceActions.innerHTML=selectedDeviceActions();$('oltContent').querySelector('.olt-detail-head').append(deviceActions);
     $('oltSelected').addEventListener('change',event=>{view.deviceId=event.target.value;view.pon='';view.page=1;view.limit=8;deviceActions.innerHTML=selectedDeviceActions();loadDetails();});
     $('oltStatus').addEventListener('change',event=>{view.status=event.target.value;view.allPons=crossPonStates.has(view.status);view.page=1;loadDetails();});
-    let timer;$('oltSearch').addEventListener('input',event=>{view.search=event.target.value;view.page=1;detailGeneration++;clearTimeout(timer);timer=setTimeout(()=>{if(active()&&context.mode!=='tickets'&&$('oltSearch')===event.target)loadDetails();},250);});
+    const input=$('oltSearch'),clear=$('oltSearchClear');let timer;
+    const search=()=>{view.search=input.value;view.page=1;detailGeneration++;clearTimeout(timer);clearTimeout(statusTimer);clear.hidden=!input.value;timer=setTimeout(()=>{if(active()&&context.mode!=='tickets'&&$('oltSearch')===input)loadDetails();},250);};
+    input.addEventListener('input',search);
+    input.addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();clearTimeout(timer);void loadDetails();}});
+    clear.addEventListener('click',()=>{input.value='';search();input.focus();});
     await loadDetails();
   }
   function followStatus(){
@@ -240,15 +244,15 @@
     const token=++detailGeneration,renderToken=generation;
     if(!view.deviceId||view.deviceId==='all')return;
     const device=payload.devices.find(row=>row.id===view.deviceId),ports=(device?.ponOverview||[]).filter(row=>row.kind==='pon'&&row.ponKey).sort((a,b)=>a.ponKey.localeCompare(b.ponKey,'en',{numeric:true}));
-    const allPons=view.allPons&&crossPonStates.has(view.status);
-    if(allPons)view.pon='';
+    const searching=Boolean(view.search.trim()),allPons=searching||view.allPons&&crossPonStates.has(view.status);
+    if(allPons&&!searching)view.pon='';
     else if(!ports.some(row=>row.ponKey===view.pon)){view.pon=ports[0]?.ponKey||'';view.page=1;}
     view.limit=8;
-    if(!ports.length||!allPons&&!view.pon){latestDetails=null;$('oltPorts').innerHTML='';$('oltOnuResults').innerHTML='<div class="olt-state">Data PON belum tersedia. Baca ulang OLT dari Ringkasan.</div>';notice(device?.error||'');return;}
+    if(!searching&&(!ports.length||!allPons&&!view.pon)){latestDetails=null;$('oltPorts').innerHTML='';$('oltOnuResults').innerHTML='<div class="olt-state">Data PON belum tersedia. Baca ulang OLT dari Ringkasan.</div>';notice(device?.error||'');return;}
     const livePon=allPons?'':view.pon;
     if(!live)latestDetails=null;
     try {
-      const result=await context.api('/api/monitoring/olt/onus?'+new URLSearchParams({oltId:view.deviceId,nasId:view.nasId,search:view.search,status:view.status,pon:view.pon,page:view.page,limit:view.limit,...(live&&livePon?{live:'1',livePon}:{})}),{timeoutMs:18000});
+      const result=await context.api('/api/monitoring/olt/onus?'+new URLSearchParams({oltId:view.deviceId,nasId:view.nasId,search:view.search,status:view.status,pon:searching?'':view.pon,page:view.page,limit:view.limit,...(live&&livePon?{live:'1',livePon}:{})}),{timeoutMs:18000});
       if(token!==detailGeneration||renderToken!==generation||!active()||!$('oltOnuResults'))return;
       latestDetails=result;
       const updated=new Map(result.devices.map(row=>[row.id,row]));payload.devices=payload.devices.map(row=>({...row,...updated.get(row.id)}));
@@ -258,10 +262,10 @@
       let statusTime=$('oltStatusRead');if(!statusTime){statusTime=document.createElement('small');statusTime.id='oltStatusRead';statusTime.className='olt-live-status';$('oltContent').querySelector('.olt-detail-head').after(statusTime);}
       const statusRead=result.statusRead;
       statusTime.textContent=statusRead?`${statusRead.stale?'Data terakhir':'Status PON '+statusRead.ponKey} · ${time(statusRead.checkedAt,true)}${statusRead.message?' · '+statusRead.message:''}`:`${allPons?'Hasil Filter · ':''}Data terakhir · ${time(result.devices[0]?.lastSuccessAt||result.devices[0]?.checkedAt,true)}`;
-      $('oltPorts').innerHTML=(crossPonStates.has(view.status)?`<button type="button" class="olt-port" data-pon="" aria-pressed="${allPons}"><strong>Hasil Filter</strong><small>${count(result.filteredTotal)} ONU</small></button>`:'')+(result.ports || []).filter(row=>row.kind==='pon').sort((a,b)=>a.ponKey.localeCompare(b.ponKey,'en',{numeric:true})).map(row=>`<button type="button" class="olt-port" data-pon="${esc(row.ponKey)}" aria-pressed="${!allPons&&view.pon===row.ponKey}"><strong>${esc(row.name)}</strong><small>${view.status||view.search?count(row.filteredTotal)+' ONU':count(row.online)+' online / '+count(row.offline)+' offline'}</small></button>`).join('');
+      $('oltPorts').innerHTML=searching?`<span class="olt-badge">Hasil Pencarian · ${count(result.filteredTotal)} ONU</span>`:(crossPonStates.has(view.status)?`<button type="button" class="olt-port" data-pon="" aria-pressed="${allPons}"><strong>Hasil Filter</strong><small>${count(result.filteredTotal)} ONU</small></button>`:'')+(result.ports || []).filter(row=>row.kind==='pon').sort((a,b)=>a.ponKey.localeCompare(b.ponKey,'en',{numeric:true})).map(row=>`<button type="button" class="olt-port" data-pon="${esc(row.ponKey)}" aria-pressed="${!allPons&&view.pon===row.ponKey}"><strong>${esc(row.name)}</strong><small>${view.status?count(row.filteredTotal)+' ONU':count(row.online)+' online / '+count(row.offline)+' offline'}</small></button>`).join('');
       $('oltPorts').querySelectorAll('[data-pon]').forEach(button=>button.addEventListener('click',()=>{view.pon=button.dataset.pon;view.allPons=!view.pon&&crossPonStates.has(view.status);view.page=1;view.limit=8;loadDetails();}));
       let control=$('oltPonControlBar');if(!control){control=document.createElement('div');control.id='oltPonControlBar';control.className='olt-pon-control';$('oltPorts').after(control);}
-      const selectedPort=(result.ports||[]).find(port=>port.kind==='pon'&&port.ponKey===view.pon),selectedDevice=payload.devices.find(device=>device.id===view.deviceId);
+      const selectedPort=!allPons&&(result.ports||[]).find(port=>port.kind==='pon'&&port.ponKey===view.pon),selectedDevice=payload.devices.find(device=>device.id===view.deviceId);
       control.hidden=!selectedPort||!selectedDevice?.ponControlAvailable;
       control.innerHTML=selectedPort&&selectedDevice?.ponControlAvailable?`<div><strong>PON ${esc(view.pon)}</strong><span class="olt-badge ${selectedPort.adminState==='disabled'?'other':selectedPort.adminState==='enabled'?'online':'unknown'}">${selectedPort.adminState==='disabled'?'Nonaktif':selectedPort.adminState==='enabled'?'Aktif':'Belum terbaca'}</span></div>${context.can('olt:pon:manage')?`<button type="button" class="ghost-button" data-olt-action="pon-control" data-id="${esc(view.deviceId)}">${glyph('power')}${selectedPort.adminState==='disabled'?'Aktifkan PON':selectedPort.adminState==='enabled'?'Nonaktifkan PON':'Atur PON'}</button>`:''}`:'';
       $('oltOnuResults').innerHTML=(result.onus.length?table(['Nama ONU / Pelanggan','PON / ID','Status','Model','Redaman RX','Jarak','ODP','Aksi'],result.onus.map(row=>[

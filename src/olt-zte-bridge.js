@@ -109,7 +109,7 @@ function inspect(result, selection, last = false, requestedKind = 'lan') {
   const detail = get('show gpon onu detail-info ' + iface), equipment = get('show gpon remote-onu equip ' + iface), capability = get('show gpon remote-onu capability ' + iface);
   if (addresses.length !== 1 || addresses[0] !== unit.address || field(detail, 'ONU interface') !== iface || field(detail, 'Serial number') !== unit.serialNumber) fail('SN berpindah, ganda, atau berbeda dari ONU terpilih.');
   if (field(detail, 'Phase state').toLowerCase() !== 'working') fail('ONU belum online pada pembacaan langsung OLT. Periksa status terbaru modem.');
-  if (field(detail, 'Config state').toLowerCase() !== 'success') fail('ONU online, tetapi sinkronisasi konfigurasi OMCI belum berhasil. Periksa konfigurasi modem terlebih dahulu.');
+  const configState=field(detail,'Config state').toLowerCase();if(!['success','fail','failed'].includes(configState))fail('Status OMCI belum terbaca lengkap. Baca ulang ONU sebelum mengubah binding.');
   const ethernet = Number(field(capability, 'Ethernet UNI number').match(/^([1-8])\b/)?.[1]);
   const vendor = field(equipment, 'Vendor ID'), model = field(equipment, 'Equipment ID'), omcc = field(equipment, 'OMCC version');
   if (!ethernet || !/^[A-Z0-9]{4}$/.test(vendor) || !model || model === 'N/A' || !/^[a-f0-9]{2}$/i.test(omcc)) fail('Model fisik atau kemampuan OMCI antarmuka belum terverifikasi.');
@@ -137,15 +137,16 @@ function inspect(result, selection, last = false, requestedKind = 'lan') {
   if(new Set(services.map(row=>row.id)).size!==services.length||services.some(row=>row.id<1||row.id>128||row.gem<1||row.userVlan<1||row.userVlan>4094||row.vlan<1||row.vlan>4094)||new Set(services.map(row=>row.userVlan)).size!==services.length)fail('Pemetaan service-port atau VLAN ONU ganda/tidak valid. Periksa konfigurasi layanan dahulu.');
   if(config.services.some(row=>row.gem<1||row.vlan<1||row.vlan>4094)||new Set(config.services.map(row=>row.name)).size!==config.services.length)fail('Pemetaan layanan OMCI tidak valid atau ganda.');
   for(const row of services)if(config.services.filter(service=>service.gem===row.gem&&service.vlan===row.userVlan).length>1)fail('VLAN memiliki lebih dari satu pemetaan layanan OMCI.');
+  for(const row of services)if(!config.services.some(service=>service.gem===row.gem&&service.vlan===row.userVlan))try{const route=require('./olt-zte-tr069').serviceRoute({unit:{services},management:managementLines,capabilities:{veips:Number(field(capability,'VEIP number'))||0}},row.userVlan);if(route.format==='flow')config.services.push({name:'flow-'+route.flowId,gem:row.gem,vlan:row.userVlan});}catch{}
   const vlans = [...new Set(services.filter(row => config.services.some(service => service.gem === row.gem && service.vlan === row.userVlan)).map(row => row.userVlan))].sort((a, b) => a - b);
   const remote = (kind === 'wlan' ? ['vlan wifi', 'vlan-filter-mode wifi', 'vlan-filter wifi'] : ['vlan eth', 'vlan-filter-mode ethuni', 'vlan-filter ethuni']).map(query => get('show gpon remote-onu ' + query + ' ' + iface));
-  const state = { target: unit, kind, model, vendor, omcc, ethernet, wifi, ssidGuard: ssids?.guard || '', interfaceLines, managementLines, ...config, servicePorts:services, vlans, remote };
+  const state = { target: unit, kind, model, vendor, omcc, configState, ethernet, wifi, ssidGuard: ssids?.guard || '', interfaceLines, managementLines, ...config, servicePorts:services, vlans, remote };
   if (Buffer.byteLength(JSON.stringify(state)) > 131072) fail('Konfigurasi ONU melebihi batas pemeriksaan aman.', 503);
   return state;
 }
 const proof = state => hash(state);
 function publicState(state, at = Date.now()) {
-  return { target: state.target, kind: state.kind, model: state.model, vendor: state.vendor, ethernet: state.ethernet, wifi: state.wifi,
+  return { target: state.target, kind: state.kind, model: state.model, vendor: state.vendor, configState:state.configState, ethernet: state.ethernet, wifi: state.wifi,
     ports: state.ports.map(port => ({ ...structuredClone(port), editable: editable(state, port), ...protection(state, port) })),
     vlans: state.vlans.filter(id => !state.protectedVlans.includes(id)), protectedVlans: [...state.protectedVlans],
     services:state.servicePorts.filter(row=>state.vlans.includes(row.userVlan)&&!state.protectedVlans.includes(row.userVlan)).map(row=>({id:row.id,gem:row.gem,userVlan:row.userVlan,vlan:row.vlan})),
@@ -330,13 +331,13 @@ async function execute(data, device, actor, input, options = {}) {
   if (process.env.MIGRATION_MODE === '1' && options.explicitDevAccess !== true) fail('Dev memerlukan izin perubahan perangkat yang eksplisit.');
   reserve(device); writes.add(device.id); plan.used = true;
   try {
-    await options.beforeSend(plan.value); let result;
-    try { result = await run(data, device, plan.value.target, options, authorize(plan.state, plan.value)); } catch { result = { success: false, submitted: null }; }
+    require('./olt-zte-view').invalidate(device);let result,admissionError;
+    try { result = await run(data, device, plan.value.target, {...options,transportOptions:{...(options.transportOptions||{}),beforeCliSession:async()=>{try{if(plan.expires<Date.now())fail('Rencana binding kedaluwarsa');check(data,device,actor);await options.beforeSend(plan.value);}catch(error){admissionError=error;throw error;}}}}, authorize(plan.state, plan.value)); } catch { if(admissionError)throw admissionError;result = { success: false, submitted: null }; }
     let actual;
     if (result.success) try { actual = verifyResult(result, plan); } catch {}
     const verified = Boolean(actual), submitted = result.submitted === true, uncertain = result.submitted == null || submitted && !verified;
     for (const key of cache.keys()) if (key.startsWith(pnp.signature(device) + ':')) cache.delete(key);
-    profiles.invalidate(device);
+    profiles.invalidate(device);require('./olt-zte-view').invalidate(device);
     if (actual) cache.set(cacheKey(device, plan.value.target, plan.value.kind), { state: actual, at: Date.now() });
     plan.result = { ok: verified, verified, submitted, uncertain, ...(actual ? { snapshot: publicState(actual) } : {}), message: verified ? 'Binding antarmuka dan VLAN terpilih dikonfirmasi melalui OMCI. Konfigurasi lain tetap.' : uncertain ? 'Hasil belum pasti. Baca ulang konfigurasi; tidak ada pengiriman ulang otomatis.' : 'Binding belum diterapkan. Periksa kembali koneksi dan konfigurasi.' };
     try { await options.afterSend(plan.result, plan.value); } catch { plan.result.persistenceWarning = true; plan.result.message += ' Audit hasil belum tersimpan.'; }

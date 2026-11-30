@@ -11,6 +11,7 @@ function target(input){
 }
 function config(device,serial,manualUrl,managementEnabled,operation){const value=manualUrl?{acsUrl:manualUrl}:serial&&require('./olt-onu-policy').get(device,serial).acsUrl?{acsUrl:require('./olt-onu-policy').get(device,serial).acsUrl}:policy.settings(device);if(operation!=='management'&&!value.acsUrl)fail('Isi URL ACS pada Otomasi ACS OLT dahulu');return tr.setting({enabled:operation!=='management',acsUrl:value.acsUrl||'',...(operation==='management'?{managementEnabled:true}:managementEnabled!==undefined?{managementEnabled}:value.managementEnabled!==undefined?{managementEnabled:value.managementEnabled}:{})});}
 function build(state,acs,operation='enable',allowAcsReplace=false){
+ if(operation==='management-disable')return removeManagement(state,acs);
  if(!['enable','disable','management'].includes(operation))fail('Pilih pengaturan VLAN100, Enable atau Disable TR069',400);
  if(operation==='management')acs=tr.setting({...acs,enabled:false,managementEnabled:true});
  const next=structuredClone(state),interfaceAdd=[],managementAdd=[],managementReplace=[];
@@ -46,6 +47,59 @@ function build(state,acs,operation='enable',allowAcsReplace=false){
  }
  return{operation,...(allowAcsReplace?{allowAcsReplace:true}:{}),config:acs,vlan:100,allocation,interfaceAdd,managementAdd,managementReplace,managementWrites,hostId:management.hostId,veipId:management.veipId,reusesService:!allocation,gemId:management.gemId,servicePortId:management.servicePortId};
 }
+function removeManagement(state,acs){
+ const filters=state.management.filter(line=>/^vlan-filter iphost \d+ pri [0-7] vlan 100$/.test(line));
+ const base={operation:'management-disable',config:{...tr.setting(acs),managementEnabled:false},vlan:100,allocation:null,interfaceAdd:[],managementAdd:[],managementReplace:[],managementRemove:[],managementWrites:[]};
+ if(!filters.length)return base;
+ if(filters.length!==1)fail('IP Host VLAN100 tidak tunggal; penghapusan otomatis ditahan');
+ const id=Number(filters[0].split(' ')[2]),host=state.hosts.find(row=>row.id===id),services=state.unit.services.filter(row=>row.vlan===100||row.userVlan===100);
+ if(id>tr.MANAGED_HOST_LIMIT||!host||services.length!==1||services[0].vlan!==100||services[0].userVlan!==100)fail('Pemetaan IP Host VLAN100 belum pasti; konfigurasi dipertahankan');
+ const service=services[0],mapped=state.management.filter(line=>/^service\b/.test(line)&&new RegExp('\\bgemport '+service.gem+'(?: |$)|\\bvlan 100$').test(line));
+ if(mapped.length!==1||!new RegExp('^service (?:FBV100|FBACS100) gemport '+service.gem+' vlan 100$').test(mapped[0]))fail('IP Host bukan layanan manajemen yang ditandai billing; dipertahankan');
+ const own=state.management.filter(line=>new RegExp('^ip-host '+id+'(?: |$)|\\biphost '+id+'(?: |$)|^(?:pppoe|ip-profile|wan-ip|ip-service-map) '+id+'(?: |$)').test(line));
+ const expected=[`switchport-bind switch_0/1 iphost ${id}`,`ip-host ${id} dhcp-enable enable ping-response enable traceroute-response enable`,`vlan-filter-mode iphost ${id} tag-filter vlan-filter untag-filter discard`,filters[0]];
+ if(host.dhcp!=='enable'||host.configuredIp!=='0.0.0.0'||hash(sorted(own))!==hash(sorted(expected)))fail('IP Host memakai konfigurasi manual atau layanan lain; dipertahankan');
+ const managementRemove=expected.slice(1);
+ return{...base,hostId:id,managementRemove,managementWrites:[`no ${filters[0]}`,`no vlan-filter-mode iphost ${id}`,`no ip-host ${id}`]};
+}
+function buildVlans(state,vlans){
+ if(!Array.isArray(vlans)||!vlans.length||vlans.length>16||new Set(vlans).size!==vlans.length||vlans.some(vlan=>!Number.isSafeInteger(vlan)||vlan<2||vlan>4094))fail('Daftar VLAN sinkronisasi tidak valid',400);
+ const missing=[];
+ for(const vlan of vlans){const rows=state.unit.services.filter(row=>row.vlan===vlan||row.userVlan===vlan);if(rows.length&&(rows.length!==1||rows[0].vlan!==vlan||rows[0].userVlan!==vlan))fail('VLAN '+vlan+' memiliki translasi atau pemetaan ganda; tidak ditimpa');if(!rows.length)missing.push(vlan);else tr.serviceRoute(state,vlan);}
+ const native={operation:'vlan-sync',config:{enabled:false,managementEnabled:false,acsUrl:''},vlans:[...vlans],vlan:null,allocation:null,interfaceAdd:[],managementAdd:[],managementReplace:[],managementWrites:[]};
+ if(!missing.length)return native;
+ if(!state.unit.tcont.length||state.unit.gems.some(gem=>state.unit.tcont.filter(row=>row.id===gem.tcont).length!==1))fail('Alokasi T-CONT layanan existing belum konsisten');
+ const legacy=state.management.some(line=>/^flow\b/.test(line));let switchName;
+ if(legacy){if(state.management.some(line=>/^service\b/.test(line)))fail('Format flow dan service bercampur; periksa pemetaan OMCI');const existing=state.unit.services.map(row=>tr.serviceRoute(state,row.vlan)),switches=[...new Set(existing.map(row=>row.switchName))];if(!existing.length||switches.length!==1||!switches[0])fail('Switch VEIP flow existing belum tunggal');switchName=switches[0];}
+ let tcont,downstream;
+ if(state.unit.tcont.length===1){tcont=state.unit.tcont[0].id;const profiles=[...new Set(state.unit.gems.filter(row=>row.tcont===tcont&&row.downstream).map(row=>row.downstream))];if(profiles.length!==1)fail('Profil bandwidth layanan existing belum tunggal');downstream=profiles[0];}
+ else{
+  // Reuse an exact data-service path; a separate management T-CONT is left alone.
+  const routes=state.unit.services.filter(row=>row.vlan!==100&&vlans.includes(row.vlan)).map(row=>tr.serviceRoute(state,row.vlan)),gems=routes.map(row=>state.unit.gems.find(gem=>gem.id===row.gem));
+  if(!gems.length||gems.some(row=>!row?.downstream)||new Set(gems.map(row=>row.tcont)).size!==1||new Set(gems.map(row=>row.downstream)).size!==1)fail('T-CONT layanan data belum tunggal; VLAN existing dipertahankan');
+  tcont=gems[0].tcont;downstream=gems[0].downstream;if(state.unit.tcont.filter(row=>row.id===tcont).length!==1)fail('T-CONT layanan data belum terverifikasi');
+ }
+ const gems=[...new Set([...state.unit.gems.map(row=>row.id),...state.management.map(line=>Number(line.match(/^gemport (\d+) flow /)?.[1])).filter(Boolean)])],ports=state.unit.services.map(row=>row.id),flows=[...new Set(state.management.flatMap(line=>{const direct=line.match(/^flow (?:mode )?(\d+)(?: |$)/),binding=line.match(/^gemport \d+ flow (\d+)$/);return[Number(direct?.[1]),Number(binding?.[1])].filter(Boolean);}))],free=(used,max)=>{for(let id=1;id<=max;id++)if(!used.includes(id)){used.push(id);return id;}fail('Kapasitas GEM, flow atau service-port ONU penuh; tipe ONU tidak diubah');};
+ for(const vlan of missing.slice(0,2)){
+  if(state.management.some(line=>new RegExp('^service FBV'+vlan+'(?: |$)|\\bvlan '+vlan+'$').test(line)))fail('Pemetaan VLAN '+vlan+' di OMCI belum cocok dengan service-port');
+  const gem=free(gems,Math.min(state.unit.limits.gem,128)),port=free(ports,128);
+  native.interfaceAdd.push(`gemport ${gem} tcont ${tcont}`,`gemport ${gem} traffic-limit downstream ${downstream}`,`service-port ${port} vport ${gem} user-vlan ${vlan} vlan ${vlan}`);
+  if(legacy){const flow=free(flows,Math.min(state.unit.limits.gem,128));native.managementAdd.push(`flow ${flow} switch ${switchName}`,`flow mode ${flow} tag-filter vlan-filter untag-filter discard`,`flow ${flow} pri 0 vlan ${vlan}`,`gemport ${gem} flow ${flow}`);}else native.managementAdd.push(`service FBV${vlan} gemport ${gem} vlan ${vlan}`);
+ }
+ native.managementWrites=[...native.managementAdd];return native;
+}
+function buildUrl(state,url,allowedUrls=[]){
+ const config=tr.setting({enabled:true,managementEnabled:false,acsUrl:url}),existing=state.management.filter(line=>/^tr069-mgmt\b/.test(line));
+ const match=existing.length===1&&existing[0].match(/^tr069-mgmt (\d+) state (unlock|lock) tag pri ([0-7]) vlan (\d+) acs (\S+)$/);
+ if(existing.length&&(!match||![config.acsUrl,...allowedUrls.map(value=>tr.setting({enabled:true,acsUrl:value}).acsUrl)].includes(tr.setting({enabled:true,acsUrl:match[5]}).acsUrl)))fail('URL ACS existing berbeda dari pengaturan OLT sebelumnya; tidak dialihkan otomatis');
+ const native=build(state,config,'enable',true);native.operation='url-sync';native.allowedUrls=[...allowedUrls];
+ if(match){
+  const after=existing[0].replace(/ acs \S+$/,' acs '+config.acsUrl);
+  native.managementAdd=[];native.managementReplace=after===existing[0]?[]:[{before:existing[0],after}];
+  native.managementWrites=after===existing[0]?[]:[`tr069-mgmt ${match[1]} acs ${config.acsUrl}`];
+ }
+ return native;
+}
 function publicState(state,device){
  const rows=state.unit.services.filter(row=>row.vlan===100||row.userVlan===100),acs=state.management.filter(line=>/^tr069-mgmt\b/.test(line)).map(line=>line.match(/\bacs (\S+)$/)?.[1]).filter(Boolean),configured=require('./olt-onu-policy').get(device,state.unit.serialNumber).acsUrl?{acsUrl:require('./olt-onu-policy').get(device,state.unit.serialNumber).acsUrl}:policy.settings(device);
  const management=state.management.filter(line=>/^tr069-mgmt\b/.test(line)),matched=management.length===1&&management[0].match(/^tr069-mgmt \d+ state (unlock|lock) tag pri [0-7] vlan (\d+) acs (\S+)$/),tr069State=!management.length?'absent':matched&&tr.setting({enabled:true,acsUrl:matched[3]}).acsUrl===configured.acsUrl?(matched[1]==='unlock'?'enabled':'disabled'):'other';
@@ -56,12 +110,14 @@ async function run(data,device,value,options,spec){
  return context.withContext(data,device,()=>{if(spec)context.authorizeRegistrationOperation(spec);return transport.executeOltCommands({olt:vendors.legacyDevice(device),password:context.decryptSecret(device.cliPasswordEnc),commands:spec?writeCommands(spec):tr.commands(value),timeoutMs:22000});},
   {...(options.transportOptions||{}),allowZteDevRead:options.explicitDevAccess===true,registrationActionAllowed:Boolean(spec),explicitDevRegistrationAction:options.explicitDevAccess===true,cliQueue:true,timeoutMs:24000});
 }
-async function load(data,device,input,options){
+async function loadNative(data,device,input,options,manualSettings=false){
  const selected=target(input),unit=await profiles.readOnu(data,device,selected.address,{...(options.transportOptions||{}),...options,allowZteDevRead:options.explicitDevAccess===true,serialNumber:selected.serialNumber,force:input.force===true,...(input.type?{type:input.type}:{})}),value={...selected,type:unit.type};
  value.tr069={enabled:false,managementEnabled:input.operation==='management'||input.managementEnabled===true,acsUrl:''};
  const raw=await run(data,device,value,options);if(!raw.success)fail('Status layanan dan manajemen ONU belum dapat dibaca',503);
- return{value,state:tr.inspect(raw,value)};
+ return{value,state:tr.inspect(raw,value,false,{manualSettings})};
 }
+const load=(data,device,input,options={})=>loadNative(data,device,input,options);
+const loadManual=(data,device,input,options={})=>loadNative(data,device,input,options,true);
 const stateKey=(device,value)=>pnp.signature(device)+':'+value.address+':'+value.serialNumber;
 function remember(device,value,state){states.set(stateKey(device,value),{value,state,at:Date.now()});while(states.size>64)states.delete(states.keys().next().value);}
 function throttle(device,actor,action){const key=device.id+':'+actor.id+':'+action;if(Date.now()-(attempts.get(key)||0)<2500)fail('Tunggu sebentar sebelum membaca ulang ONU',429);attempts.set(key,Date.now());while(attempts.size>128)attempts.delete(attempts.keys().next().value);}
@@ -80,19 +136,42 @@ async function prepare(data,device,actor,input,options={}){
  },{invalidate:false});
 }
 function writeCommands(spec){
- const reads=tr.commands({...spec.value,tr069:spec.native.config}),iface='gpon-onu_'+spec.value.address,native=spec.native;
+ const native=spec.native,reads=tr.commands({...spec.value,tr069:native.config}).concat(native.operation==='vlan-sync'?native.vlans.map(vlan=>'show vlan '+vlan):[]),iface='gpon-onu_'+spec.value.address;
  return[...reads,'configure terminal',...(native.interfaceAdd.length?['interface '+iface,...native.interfaceAdd,'exit']:[]),'pon-onu-mng '+iface,...native.managementWrites,'end',...reads.slice(2)];
 }
 function authorize(spec){
- if(hash(build(spec.state,config(spec.device,spec.value.serialNumber,spec.value.acsUrl,spec.value.managementEnabled,spec.value.operation),spec.value.operation||'enable',spec.native.allowAcsReplace===true))!==hash(spec.native))fail('Rencana atau URL ACS OLT berubah');
+ if(spec.value.huaweiAutomatic&&(!require('./olt-zte-huawei-iphost').enabled(spec.device,spec.value.serialNumber)||spec.value.operation!=='management'))fail('Otomasi IP Host Huawei dinonaktifkan; perubahan ditahan');
+ if(spec.value.operation==='url-sync'){
+  const settings=policy.settings(spec.device),override=require('./olt-onu-policy').get(spec.device,spec.value.serialNumber);
+  if(!settings.enabled||settings.acsUrl!==spec.native.config.acsUrl||override.acs!=='inherit'||hash(buildUrl(spec.state,settings.acsUrl,spec.native.allowedUrls))!==hash(spec.native))fail('Pengaturan atau pengecualian URL berubah; sinkronisasi dibatalkan');
+  const commands=writeCommands(spec);return{...spec,commands,mutationStart:commands.indexOf('configure terminal')+1,mutationEnd:commands.indexOf('end'),submitted:false,verified:false,used:false};
+ }
+ if(spec.value.operation==='vlan-sync'){
+  const preset=pnp.presets(spec.device)[spec.value.address.split(':')[0]];
+  if(!preset||preset.revision!==spec.value.presetRevision||require('./olt-onu-policy').get(spec.device,spec.value.serialNumber).services!=='inherit'||spec.native.vlans.some(vlan=>!preset.vlans.includes(vlan))||hash(buildVlans(spec.state,spec.native.vlans))!==hash(spec.native))fail('Preset atau pengecualian VLAN berubah; sinkronisasi dibatalkan');
+  const commands=writeCommands(spec);return{...spec,commands,mutationStart:commands.indexOf('configure terminal')+1,mutationEnd:commands.indexOf('end'),submitted:false,verified:false,used:false};
+ }
+ const acs=spec.value.operation==='management-disable'?policy.settings(spec.device):config(spec.device,spec.value.serialNumber,spec.value.acsUrl,spec.value.managementEnabled,spec.value.operation);
+ if(spec.value.operation==='management-disable'&&tr.managementEnabled(acs))fail('IP Host otomatis sudah diaktifkan kembali; pencabutan dibatalkan');
+ if(hash(build(spec.state,acs,spec.value.operation||'enable',spec.native.allowAcsReplace===true))!==hash(spec.native))fail('Rencana atau URL ACS OLT berubah');
  const commands=writeCommands(spec);return{...spec,commands,mutationStart:commands.indexOf('configure terminal')+1,mutationEnd:commands.indexOf('end'),submitted:false,verified:false,used:false};
 }
 function verifyResult(raw,spec){
  const actual=tr.inspect(raw,{...spec.value,tr069:spec.native.config},true),native=spec.native;
  const expect=(before,added,after)=>hash(sorted([...before,...added]))===hash(sorted(after));
- const remaining=spec.state.management.filter(line=>!native.managementReplace.some(row=>row.before===line)),added=[...native.managementAdd,...native.managementReplace.map(row=>row.after)];
+ const remaining=spec.state.management.filter(line=>!(native.managementRemove||[]).includes(line)&&!native.managementReplace.some(row=>row.before===line)),added=[...native.managementAdd,...native.managementReplace.map(row=>row.after)];
  if(!expect(spec.state.interfaceLines,native.interfaceAdd,actual.interfaceLines)||!expect(remaining,added,actual.management))fail('Hasil pengaturan TR069 belum sesuai; periksa layanan ONU sebelum mencoba kembali');
- const pending=build(actual,native.config,native.operation,native.allowAcsReplace===true);if(pending.interfaceAdd.length||pending.managementAdd.length||pending.managementReplace.length)fail('Pengaturan TR069 belum lengkap');
+ const pending=native.operation==='url-sync'?buildUrl(actual,native.config.acsUrl,native.allowedUrls):native.operation==='vlan-sync'?buildVlans(actual,native.vlans):build(actual,native.config,native.operation,native.allowAcsReplace===true);
+ if(native.operation!=='vlan-sync'&&(pending.interfaceAdd.length||pending.managementAdd.length||pending.managementReplace.length))fail('Pengaturan TR069 belum lengkap');
+ if(native.operation==='vlan-sync'){
+  if(hash(actual.hosts)!==hash(spec.state.hosts)||hash(actual.unit.tcont)!==hash(spec.state.unit.tcont))fail('IP Host atau bandwidth berubah saat penambahan VLAN');
+  return{configured:true,addedVlans:native.interfaceAdd.filter(line=>line.startsWith('service-port ')).map(line=>Number(line.match(/ vlan (\d+)$/)[1])),remaining:pending.managementWrites.length>0,internetPreserved:true,tr069Preserved:true};
+ }
+ if(native.operation==='management-disable'){
+  if(pending.managementWrites.length||actual.hosts.some(row=>row.id!==native.hostId&&hash(row)!==hash(spec.state.hosts.find(other=>other.id===row.id)))||actual.hosts.length!==spec.state.hosts.length)fail('IP Host lain berubah saat pencabutan');
+  const host=actual.hosts.find(row=>row.id===native.hostId);if(native.hostId&&(host?.dhcp!=='disable'||host.configuredIp!=='0.0.0.0'))fail('Pencabutan DHCP IP Host belum terverifikasi');
+  return{configured:true,managementRemoved:true,hostId:native.hostId||null,tr069Preserved:true,internetPreserved:true};
+ }
  if(native.operation==='disable'){
   if(hash(actual.hosts)!==hash(spec.state.hosts))fail('IP Host berubah saat Disable TR069');
   return{configured:true,enabled:false,vlan:native.vlan,acsVerified:false};
@@ -105,6 +184,7 @@ function verifyResult(raw,spec){
 function verifyStep(outputs,grant,index,prompt){
  const start=grant.commands.indexOf('configure terminal'),command=grant.commands[index];
  if(index===start-1&&tr.proof(tr.inspect({success:true,outputs},{...grant.value,tr069:grant.native.config}))!==tr.proof(grant.state))fail('Konfigurasi atau identitas ONU berubah sebelum perubahan manajemen');
+ if(index===start-1&&grant.native.operation==='vlan-sync')for(const vlan of grant.native.vlans){const rows=outputs.filter(row=>row.command==='show vlan '+vlan);if(rows.length!==1||!new RegExp('^vlanid\\s*:\\s*'+vlan+'\\s*$','m').test(String(rows[0].stdout).replace(/\r/g,'')))fail('VLAN '+vlan+' belum tersedia di OLT; tidak dibuat otomatis');}
  if(index===start&&!/\(config\)#\s*$/.test(prompt))fail('Mode konfigurasi belum terverifikasi');
  if(index>start&&index<grant.mutationEnd){
   if(command.startsWith('interface ')&&!/\(config-if\)#\s*$/.test(prompt)||command.startsWith('pon-onu-mng ')&&!prompt.trim().endsWith('(gpon-onu-mng '+grant.value.address+')#'))fail('Target konfigurasi ONU belum pasti');
@@ -119,8 +199,8 @@ async function execute(data,device,actor,input,options={}){
  if(typeof options.beforeSend!=='function'||typeof options.afterSend!=='function')fail('Audit push VLAN100 wajib tersedia');
  if(process.env.MIGRATION_MODE==='1'&&options.explicitDevAccess!==true)fail('Akses perubahan perangkat di Dev belum diizinkan');
  return require('./olt-zte-registration').managementOperation(data,device,actor,async()=>{
-  plan.used=true;require('./olt-zte-view').invalidate(device);await options.beforeSend(plan.value);const spec={phase:'acs-onu',device,state:plan.state,value:plan.value,native:plan.native};let raw;
-  try{raw=await run(data,device,plan.value,options,spec);}catch{raw={success:false,submitted:null};}
+  plan.used=true;require('./olt-zte-view').invalidate(device);const spec={phase:'acs-onu',device,state:plan.state,value:plan.value,native:plan.native};let raw,admissionError;
+  try{raw=await run(data,device,plan.value,{...options,transportOptions:{...(options.transportOptions||{}),beforeCliSession:async()=>{try{if(plan.expires<Date.now())fail('Rencana ACS kedaluwarsa');pnp.check(data,device,actor);await options.beforeSend(plan.value);}catch(error){admissionError=error;throw error;}}}},spec);}catch{if(admissionError)throw admissionError;raw={success:false,submitted:null};}
   let result;try{if(raw.success)result=verifyResult(raw,spec);}catch{}
   states.delete(stateKey(device,plan.value));if(result)remember(device,plan.value,tr.inspect(raw,plan.value,true));
   const verified=Boolean(result),submitted=raw.submitted===true,uncertain=raw.submitted==null||submitted&&!verified;
@@ -128,4 +208,4 @@ async function execute(data,device,actor,input,options={}){
   try{await options.afterSend(output,plan.value);}catch{output.persistenceWarning=true;output.message+=' Audit hasil belum tersimpan.';}return output;
  });
 }
-module.exports={target,build,publicState,read,prepare,execute,writeCommands,authorize,verifyStep,verifyResult,load};
+module.exports={target,build,buildUrl,buildVlans,publicState,read,prepare,execute,writeCommands,authorize,verifyStep,verifyResult,load,loadManual};

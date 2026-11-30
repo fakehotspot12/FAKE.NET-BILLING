@@ -2,6 +2,26 @@
 
 Semua perubahan penting FAKE.NET Billing dicatat di file ini.
 
+## [4.8.0] - 2026-11-30
+
+### Improved
+
+- Mempercepat daftar ONU lintas vendor dari cache bersama tanpa polling perangkat setiap pergantian halaman. Permintaan cache bersamaan digabung dan jumlah pekerjaan dibatasi.
+- Pembacaan pengaturan ONU ZTE memakai maksimal dua sesi baca terverifikasi; permintaan ONU yang sama digabung. Respons lambat atau gagal mengembalikan antrean ke satu sesi sementara, termasuk permintaan yang sudah mengantre.
+- Pencarian nama, SN dan MAC berada di dalam OLT terpilih dan mencakup seluruh PON, tetap delapan ONU per halaman. Menghapus pencarian mengembalikan pilihan PON sebelumnya.
+- Merapikan daftar IP Host berdasarkan indeks. Laporan IP duplikat dari slot kosong tidak lagi ditampilkan sebagai beberapa konfigurasi aktif; IP WAN dari ACS hanya dipadankan setelah identitas dan VLAN sesuai.
+
+### Fixed
+
+- Melengkapi pemisahan push URL TR-069 dan IP Host, penerapan selektif ke ONU existing, sinkronisasi VLAN, dan opsi IP Host untuk perangkat Huawei. Pengecualian per ONU dan konfigurasi manual existing tetap dipertahankan.
+- Membuka editor manual layanan dan IP Host ketika identitas/topologi lengkap sudah terverifikasi meskipun status konfigurasi OMCI gagal. Parser untuk otomasi tetap ketat; konfigurasi tidak ditebak.
+- Mengurangi pembacaan awal berulang, membatasi waktu operasi dan mencegah hasil cache lama muncul kembali setelah perubahan. Data terakhir saat koneksi gagal hanya menjadi tampilan baca-saja, bukan bukti untuk aksi tulis.
+
+### Security
+
+- Simpan, hapus, reboot dan terminal tetap memakai akses eksklusif. Izin, SN, posisi dan revisi diperiksa kembali sebelum perintah terkirim; aksi yang hasilnya belum pasti tidak diulang otomatis.
+- Installer/updater menyertakan seluruh modul, pengujian dan Virtual Parameters dalam manifest rilis. Data pelanggan, kredensial, konfigurasi operasional serta definisi ACS kustom tidak disertakan atau diganti oleh paket rilis.
+
 ## [4.7.4] - 2026-11-27
 
 ### Improved

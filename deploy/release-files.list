@@ -212,6 +212,10 @@ src/olt-zte-bandwidth.js
 src/olt-zte-bridge.js
 src/olt-zte-catalogue.js
 src/olt-zte-inventory.js
+src/olt-zte-management-cleanup.js
+src/olt-zte-vlan-sync.js
+src/olt-zte-url-sync.js
+src/olt-zte-url-only.js
 src/olt-zte-onu.js
 src/olt-zte-pnp.js
 src/olt-zte-profiles.js
@@ -312,6 +316,12 @@ test/olt-zte-inventory.test.js
 test/olt-zte-onu.test.js
 test/olt-zte-login.test.js
 test/olt-zte-manual-registration.test.js
+test/olt-zte-management-cleanup.test.js
+test/olt-onu-search.test.js
+test/olt-zte-url-sync.test.js
+test/olt-zte-legacy-sync.test.js
+test/olt-zte-url-only.test.js
+test/olt-zte-vlan-sync.test.js
 test/olt-zte-pnp.test.js
 test/olt-zte-profiles.test.js
 test/olt-zte-queue.test.js
@@ -358,3 +368,4 @@ test/olt-onu-policy.test.js
 test/olt-automation-profiles.test.js
 test/helpers/olt-settings-fixture.js
 src/olt-zte-view.js
+src/olt-zte-huawei-iphost.js

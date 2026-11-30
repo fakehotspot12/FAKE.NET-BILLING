@@ -3,7 +3,7 @@
 // Read views are independent of write eligibility. Native mutations still use
 // the strict parser and a new preflight; partial views never authorize writes.
 const net=require('node:net'),pnp=require('./olt-zte-pnp'),tr=require('./olt-zte-tr069'),vendors=require('./olt-vendors');
-const cache=new Map(),pending=new Map(),types=new Map(),acsCache=new Map(),acsPending=new Map();
+const cache=new Map(),pending=new Map(),types=new Map(),acsCache=new Map(),acsPending=new Map(),epochs=new Map();
 const fail=(message,status=409)=>{throw Object.assign(Error(message),{status});};
 const get=(raw,command)=>raw.outputs?.find(row=>row.command===command)?.stdout||'';
 const field=(text,label)=>String(text).replace(/\r/g,'').match(new RegExp('^[ \\t]*'+label+'[ \\t]*:[ \\t]*([^\\n]*)','im'))?.[1]?.trim()||'';
@@ -46,37 +46,58 @@ function serviceRows(text,value){
 }
 function parse(raw,value){
  const meta=identity(raw,value),issues=[],iface='gpon-onu_'+value.address;
- let strict;try{strict=tr.inspect(raw,{...value,type:meta.type});}catch(error){issues.push(error.message);}
+ let strict,manual;try{strict=tr.inspect(raw,{...value,type:meta.type});}catch(error){issues.push(error.message);if(/^(?:fail|failed)$/i.test(meta.configState))try{manual=tr.inspect(raw,{...value,type:meta.type},false,{manualSettings:true});}catch{}}
  let management=[];try{management=tr.managementLines(get(raw,'show onu running config '+iface),'pon-onu-mng '+iface);}catch{try{management=tr.lines(get(raw,'show onu running config '+iface),'pon-onu-mng '+iface);}catch{}issues.push('Sebagian pengaturan manajemen existing hanya dapat dilihat');}
  let hosts=[];try{hosts=hostRows(get(raw,'show gpon remote-onu ip-host '+iface));}catch{issues.push('Tabel IP Host belum lengkap; periksa ulang.');}if(!hosts.length)issues.push('OLT belum mengirim tabel IP Host; layanan yang terbaca tetap ditampilkan');
  const cap=get(raw,'show gpon remote-onu capability '+iface),count=label=>{const n=Number(field(cap,label));return Number.isSafeInteger(n)&&n>0&&n<=255?n:0;};
- const unit=strict?.unit||graph(raw,value,meta,issues),ports=serviceRows(get(raw,'show service-port interface '+iface),value);if(ports&&JSON.stringify(ports)!==JSON.stringify(unit.services)){unit.services=ports;strict=null;issues.push('Pemetaan VLAN dibaca dari tabel service-port OLT; editor menunggu verifikasi konfigurasi lengkap.');}const state={...(strict||{}),unit,management,hosts,capabilities:strict?.capabilities||{ipHosts:count('IP host number'),veips:count('VEIP number')},writeVerified:!!strict,readIssues:[...new Set(issues)],checkedAt:new Date().toISOString()};
+ const verified=strict||manual,unit=verified?.unit||graph(raw,value,meta,issues),ports=serviceRows(get(raw,'show service-port interface '+iface),value);if(ports&&JSON.stringify(ports)!==JSON.stringify(unit.services)){unit.services=ports;strict=null;manual=null;issues.push('Pemetaan VLAN dibaca dari tabel service-port OLT; editor menunggu verifikasi konfigurasi lengkap.');}const state={...(verified||{}),unit,management,hosts,capabilities:verified?.capabilities||{ipHosts:count('IP host number'),veips:count('VEIP number')},writeVerified:!!strict,manualWriteVerified:!!(strict||manual),readIssues:[...new Set(issues)],checkedAt:new Date().toISOString()};
  return state;
 }
-async function run(data,device,commands,options){
- const[,context,transport]=await vendors.loadLibrary();return context.withContext(data,device,()=>transport.executeOltCommands({olt:vendors.legacyDevice(device),password:context.decryptSecret(device.cliPasswordEnc),commands,timeoutMs:18000}),{...(options.transportOptions||{}),cliQueue:true,timeoutMs:20000,allowZteDevRead:options.explicitDevAccess===true});
+async function run(data,device,commands,options,allowPartial=false){
+ const budget=Math.min(18000,(options.readDeadline||Date.now()+18000)-Date.now());if(budget<=0)fail('Batas waktu pembacaan ONU tercapai',503);
+ const[,context,transport]=await vendors.loadLibrary(),result=await context.withContext(data,device,()=>transport.executeOltCommands({olt:vendors.legacyDevice(device),password:context.decryptSecret(device.cliPasswordEnc),commands,timeoutMs:budget}),{...(options.transportOptions||{}),localZteReads:options.localZteReads===true,cliQueue:true,timeoutMs:budget,allowZteDevRead:options.explicitDevAccess===true});
+ if(!result.success&&!allowPartial)fail(result.error||'Pembacaan ONU belum lengkap',503);return result;
 }
 async function read(data,device,actor,input,options={}){
  pnp.check(data,device,actor,{readOnly:true});const value=require('./olt-zte-acs').target(input),key=pnp.signature(device)+':'+value.address+':'+value.serialNumber,old=cache.get(key);
+ if(input.type!==undefined&&input.type!==''&&(typeof input.type!=='string'||!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(input.type)))fail('Tipe ONU dari inventory tidak valid',400);
+ options={...options,localZteReads:options.localZteReads!==false,readDeadline:Math.min(options.readDeadline||Infinity,Date.now()+30000)};
  if(pending.has(key))return structuredClone(await pending.get(key));if(!input.force&&old&&Date.now()-old.at<15000)return structuredClone(old.state);
  if(pending.size>=8)fail('Antrean pembacaan ONU penuh. Coba kembali sebentar.',429);
  const task=require('./olt-zte-registration').managementOperation(data,device,actor,async()=>{
-  let type=types.get(key);const iface='gpon-onu_'+value.address;
+  const signature=pnp.signature(device),epoch=epochs.get(signature)||0;
+  let type=types.get(key)||input.type;const iface='gpon-onu_'+value.address;
   if(!type){const raw=await run(data,device,['enable','terminal length 0','show gpon onu by sn '+value.serialNumber,'show gpon onu detail-info '+iface],options);type=identity(raw,value).type;types.set(key,type);bounded(types);}
-  const commands=['enable','terminal length 0','show gpon onu by sn '+value.serialNumber,'show gpon onu detail-info '+iface,'show running-config interface '+iface,'show onu running config '+iface,'show gpon remote-onu ip-host '+iface,'show service-port interface '+iface,'show gpon remote-onu capability '+iface,'show onu-type gpon '+type,'show version-running','show vlan 100'];
-  const raw=await run(data,device,commands,options),state=parse(raw,value);types.set(key,state.unit.type);cache.set(key,{state,at:Date.now()});bounded(cache);return state;
- },{invalidate:false,readOnly:true});pending.set(key,task);
+  const commands=type=>['enable','terminal length 0','show gpon onu by sn '+value.serialNumber,'show gpon onu detail-info '+iface,'show running-config interface '+iface,'show onu running config '+iface,'show gpon remote-onu ip-host '+iface,'show service-port interface '+iface,'show gpon remote-onu capability '+iface,'show onu-type gpon '+type,'show version-running','show vlan 100'];
+  let raw=await run(data,device,commands(type),options,true);if(!raw.success&&!get(raw,'show gpon onu detail-info '+iface).trim())fail(raw.error||'Pembacaan ONU belum lengkap',503);const actual=identity(raw,value).type;if(actual!==type)raw=await run(data,device,commands(actual),options);else if(!raw.success)fail(raw.error||'Pembacaan ONU belum lengkap',503);
+  const state=parse(raw,value);if((epochs.get(signature)||0)!==epoch)fail('Konfigurasi ONU berubah saat dibaca. Periksa ulang.',409);types.set(key,state.unit.type);cache.set(key,{state,at:Date.now()});bounded(cache);return state;
+ },{invalidate:false,readOnly:true,localZteReads:options.localZteReads===true}).catch(error=>{
+  // A failed display refresh is never a write proof or a new cache timestamp.
+  const age=old?Date.now()-old.at:Infinity;
+  if([429,503].includes(error.status)&&old&&cache.get(key)===old&&age>=0&&age<60000){const state=structuredClone(old.state);state.writeVerified=false;state.manualWriteVerified=false;state.stale=true;state.readIssues=[...new Set([...state.readIssues,'Data terakhir; pembacaan terbaru belum tersedia. Periksa ulang sebelum mengubah konfigurasi.'])];return state;}
+  throw error;
+ });pending.set(key,task);
  try{return structuredClone(await task);}finally{pending.delete(key);}
+}
+function mirroredHostSource(state,host){
+ const ip=host.reportedIp??host.ip,mac=String(host.mac||'').replace(/[^a-f0-9]/gi,'').toUpperCase();
+ if(host.dhcp!=='disable'||host.configuredIp!=='0.0.0.0'||!validIp(ip)||!/^[A-F0-9]{12}$/.test(mac)||/^0{12}$/.test(mac))return null;
+ const owns=(line,id)=>new RegExp('^(?:ip-host|pppoe|wan-ip|ip-profile|ip-service-map) '+id+'(?: |$)|\\biphost '+id+'(?: |$)').test(line),management=state.management||[];
+ if(management.some(line=>!line.startsWith('switchport-bind ')&&owns(line,host.id)))return null;
+ const sources=(state.hosts||[]).filter(row=>row.id!==host.id&&(row.reportedIp??row.ip)===ip&&String(row.mac||'').replace(/[^a-f0-9]/gi,'').toUpperCase()===mac&&management.some(line=>new RegExp('^vlan-filter iphost '+row.id+' pri [0-7] vlan [1-9]\\d{0,3}$').test(line))&&(row.dhcp==='enable'||validIp(row.configuredIp)||management.some(line=>new RegExp('^pppoe '+row.id+'(?: |$)').test(line))));
+ return sources.length===1?sources[0].id:null;
 }
 function correlate(state,rows=[]){
  const hosts=structuredClone(state.hosts),wans=rows.filter(row=>validIp(row.ip));
  for(const host of hosts){const own=state.management.map(line=>line.match(new RegExp('^vlan-filter iphost '+host.id+' pri [0-7] vlan (\\d+)$'))).filter(Boolean),vlan=own.length===1?Number(own[0][1]):null;
   const matching=wans.filter(row=>vlan!==null&&row.vlan===vlan&&row.fresh),other=wans.filter(row=>row.fresh&&row.ip===host.ip&&vlan!==null&&row.vlan!==null&&row.vlan!==vlan);
   host.reportedIp=host.ip;host.displayIp=validIp(host.ip)?host.ip:null;host.ipSource=host.displayIp?'olt-omci':'unreported';host.ipNote='';
-  if(matching.length===1){host.displayIp=matching[0].ip;host.ipSource='acs-wan';host.ipCheckedAt=matching[0].checkedAt;host.ipNote='IP WAN VLAN '+vlan+' dari ACS, SN perangkat cocok.';}
+  const mirrored=mirroredHostSource(state,host);
+  if(mirrored!==null){host.displayIp=null;host.ipSource='mirrored-inactive-host';host.ipNote='Belum dikonfigurasi; IP yang dilaporkan modem sama dengan IP Host '+mirrored+'.';}
+  else if(matching.length===1){host.displayIp=matching[0].ip;host.ipSource='acs-wan';host.ipCheckedAt=matching[0].checkedAt;host.ipNote='IP WAN VLAN '+vlan+' dari ACS, SN perangkat cocok.';}
   else if(other.length){host.displayIp=null;host.ipSource='different-wan';host.ipNote='Alamat yang dilaporkan OLT cocok dengan WAN VLAN '+[...new Set(other.map(row=>row.vlan))].join(', ')+', bukan bukti IP DHCP VLAN '+vlan+'.';}
   else if(!host.displayIp){host.ipNote=host.mac?'OLT belum melaporkan IP aktif; lease DHCP belum terverifikasi.':'IP Host/MAC belum dilaporkan ONU melalui OMCI; status DHCP belum terverifikasi.';}
-  if(!own.length&&host.dhcp==='disable')host.ipNote=host.displayIp?'IP dilaporkan tanpa binding VLAN; host tidak dianggap kosong.':host.ipNote;
+  if(!own.length&&host.dhcp==='disable'&&mirrored===null)host.ipNote=host.displayIp?'IP dilaporkan tanpa binding VLAN; host tidak dianggap kosong.':host.ipNote;
  }return hosts;
 }
 async function wanSources(settings,serialNumber,force=false){
@@ -84,5 +105,5 @@ async function wanSources(settings,serialNumber,force=false){
  const key=require('node:crypto').createHash('sha256').update(JSON.stringify(genie.normalizeSettings(settings))).digest('hex')+':'+serialNumber,old=acsCache.get(key);if(!force&&old&&Date.now()-old.at<15000)return structuredClone(old.rows);if(acsPending.has(key))try{return structuredClone(await acsPending.get(key));}catch{return[];}
  const task=(async()=>{const rows=await genie.onuWanAddresses(settings,serialNumber);acsCache.set(key,{rows,at:Date.now()});bounded(acsCache);return rows;})();acsPending.set(key,task);try{return structuredClone(await task);}catch{return[];}finally{acsPending.delete(key);}
 }
-function invalidate(device){const prefix=pnp.signature(device)+':';for(const key of cache.keys())if(key.startsWith(prefix))cache.delete(key);}
-module.exports={invalidate,read,parse,serviceRows,hostRows,identity,correlate,wanSources};
+function invalidate(device){const signature=pnp.signature(device),prefix=signature+':';epochs.set(signature,(epochs.get(signature)||0)+1);bounded(epochs,256);for(const map of[cache,types])for(const key of map.keys())if(key.startsWith(prefix))map.delete(key);}
+module.exports={invalidate,read,parse,serviceRows,hostRows,identity,correlate,wanSources,mirroredHostSource};

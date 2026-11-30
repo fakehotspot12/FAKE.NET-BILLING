@@ -43,8 +43,9 @@ async function read(data, device, actor, options = {}) {
   attempts.set(key, Date.now());
   while (attempts.size > 64) attempts.delete(attempts.keys().next().value);
   const task = (async () => {
+    const budget=Math.min(18000,(options.readDeadline||Date.now()+18000)-Date.now());if(budget<=0)fail('Batas waktu pembacaan katalog tercapai.',503);
     const [, context, transport] = await vendors.loadLibrary();
-    const raw = await context.withContext(data, device, () => transport.executeOltCommands({ olt: vendors.legacyDevice(device), password: context.decryptSecret(device.cliPasswordEnc), commands, timeoutMs: 17000 }), { ...(options.transportOptions || {}), allowZteDevRead: options.explicitDevAccess === true, cliQueue: true, timeoutMs: 18000 });
+    const raw = await context.withContext(data, device, () => transport.executeOltCommands({ olt: vendors.legacyDevice(device), password: context.decryptSecret(device.cliPasswordEnc), commands, timeoutMs: Math.min(17000,budget) }), { ...(options.transportOptions || {}), allowZteDevRead: options.explicitDevAccess === true, cliQueue: true, timeoutMs: budget });
     if (!raw.success) fail('Katalog OLT belum terbaca lengkap.', 503);
     const catalogue = profiles.parseCatalogue(raw), types = raw.outputs?.filter(row => row.command === 'show onu-type gpon');
     if (types?.length !== 1) fail('Katalog jenis modem belum lengkap.', 503);

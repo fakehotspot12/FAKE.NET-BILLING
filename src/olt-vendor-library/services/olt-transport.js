@@ -2,28 +2,41 @@ import { spawn } from 'node:child_process';
 import { current, request, remaining } from './context.js';
 import { createRequire } from 'node:module';
 const require=createRequire(import.meta.url);
-const busy=new Set(),waiting=new Map();
-export function claimOlt(id){if(busy.has(id))return false;busy.add(id);return true;}
-export function releaseOlt(id){
+const busy=new Set(),waiting=new Map(),readers=new Map(),readCooldown=new Map();
+export function claimOlt(id){if(busy.has(id)||readers.has(id))return false;busy.add(id);return true;}
+function drain(id){
   const queue=waiting.get(id);
-  while(queue?.length){const next=queue.shift();if(!queue.length)waiting.delete(id);if(next.signal.aborted){next.cancel();continue;}next.grant();return;}
-  busy.delete(id);
+  while(queue?.length&&!busy.has(id)){
+    const next=queue[0];if(next.signal.aborted){next.cancel();continue;}
+    if(next.readOnly&&(readCooldown.get(id)||0)>Date.now())next.readOnly=false;
+    const active=readers.get(id)||0;if(next.readOnly?active>=2:active>0)return;
+    queue.shift();if(!queue.length)waiting.delete(id);
+    if(next.readOnly)readers.set(id,active+1);else busy.add(id);
+    next.grant();if(!next.readOnly)return;
+  }
 }
-export function waitForOlt(id,{signal,timeoutMs=8000,priority=false}={}){
+export function releaseOlt(id){busy.delete(id);drain(id);}
+function releaseRead(id){const active=readers.get(id)||0;if(active<=1)readers.delete(id);else readers.set(id,active-1);drain(id);}
+function claimRead(id){if(busy.has(id)||waiting.get(id)?.length||(readers.get(id)||0)>=2)return false;readers.set(id,(readers.get(id)||0)+1);return true;}
+export function waitForOlt(id,{signal,timeoutMs=8000,priority=false,readOnly=false}={}){
   if(signal?.aborted)return Promise.reject(Object.assign(Error('Permintaan terminal dibatalkan'),{status:409}));
-  if(claimOlt(id))return Promise.resolve();
+  if(readOnly?claimRead(id):claimOlt(id))return Promise.resolve(readOnly);
   const queue=waiting.get(id)||[];
   if(queue.length>=4||[...waiting.values()].reduce((n,rows)=>n+rows.length,0)>=32)return Promise.reject(Object.assign(Error('Antrean konfigurasi OLT penuh. Coba kembali setelah proses selesai.'),{status:429}));
   return new Promise((resolve,reject)=>{
     let timer,settled=false;
     const clean=()=>{clearTimeout(timer);signal?.removeEventListener('abort',cancel);const at=queue.indexOf(entry);if(at>=0)queue.splice(at,1);if(!queue.length)waiting.delete(id);};
     const cancel=()=>{if(settled)return;settled=true;clean();reject(Object.assign(Error('Batas waktu antrean OLT tercapai. Tutup terminal manual jika masih terbuka, lalu periksa kembali.'),{status:429}));};
-    const entry={signal:signal||{aborted:false},cancel,grant:()=>{if(settled)return;settled=true;clean();resolve();}};
+    const entry={signal:signal||{aborted:false},readOnly,cancel,grant:()=>{if(settled)return;settled=true;clean();resolve(entry.readOnly);}};
     if(priority)queue.unshift(entry);else queue.push(entry);waiting.set(id,queue);signal?.addEventListener('abort',cancel,{once:true});
     timer=setTimeout(cancel,Math.max(1,Math.min(priority?20000:8000,timeoutMs)));
   });
 }
-function acquireQueuedOlt(id){const context=current();return waitForOlt(id,{signal:context.controller.signal,timeoutMs:remaining(),priority:context.cliPriority===true});}
+function acquireQueuedOlt(id,readOnly=false){const context=current();return waitForOlt(id,{signal:context.controller.signal,timeoutMs:remaining(),priority:context.cliPriority===true,readOnly});}
+export function parallelStatus(id){return{readers:readers.get(id)||0,exclusive:busy.has(id),queued:waiting.get(id)?.length||0,pausedUntil:readCooldown.get(id)||0};}
+function parallelSafe(commands){
+  return commands.every(command=>command==='enable'||command==='terminal length 0'||/^(?:show version-running|show vlan 100|show gpon onu by sn [A-Z0-9]{12}|show gpon onu detail-info gpon-onu_\d{1,2}\/\d{1,2}\/\d{1,2}:[1-9]\d{0,3}|show (?:running-config interface|onu running config|gpon remote-onu (?:ip-host|capability)|service-port interface) gpon-onu_\d{1,2}\/\d{1,2}\/\d{1,2}:[1-9]\d{0,3}|show onu-type gpon [A-Za-z0-9][A-Za-z0-9_.-]{0,63})$/.test(command));
+}
 export function isRebootProbe(commands,vendor){return Array.isArray(commands)&&['?','reboot ?','reload ?','system reboot ?'].includes(commands.at(-1))&&['["enable"]','["enable","config"]','["enable","configure terminal"]','["enable","system-view"]',...(vendor==='hsgq'?['["enable","configure"]']:[])].includes(JSON.stringify(commands.slice(0,-1)));}
 export function loginDenied(output=''){
   // Login-history counters are not denials; wait for a complete line so a split
@@ -114,19 +127,23 @@ export async function executeOltCommands({olt,password,commands,timeoutMs}){
   if(hsgqWrite)context.hsgqGrant.used=true;
   if(!help&&!saving&&!onuWrite&&!probe&&!reboot&&!ponWrite&&!ponRead&&!pnpWrite&&!bandwidthWrite&&!registrationWrite&&!bridgeWrite&&!hsgqRead&&!hsgqWrite&&!zteOnuWrite)assertReadCommands(commands);
   if(olt.id!==context.device.id||olt.host!==context.device.host||olt.protocol!==(context.device.cliProtocol||'telnet')||Number(olt.port)!==Number(context.device.cliPort||23)||!['ssh','telnet'].includes(olt.protocol)||!Number.isInteger(Number(olt.port))||Number(olt.port)<1||Number(olt.port)>65535)throw new Error('Vendor CLI target rejected');
+  if((context.data.oltDevices||[]).some(row=>row.id!==context.device.id&&row.enabled!==false&&row.cliEnabled&&String(row.host).toLowerCase()===String(olt.host).toLowerCase()&&(row.cliProtocol||'telnet')===olt.protocol&&Number(row.cliPort||23)===Number(olt.port)))throw Object.assign(Error('Koneksi CLI yang sama terdaftar pada beberapa OLT. Periksa koneksi OLT sebelum melanjutkan.'),{status:409});
+  let parallelRead=context.localZteReads&&parallelSafe(commands)&&![context.oltRebootGrant,context.ponGrant,context.pnpGrant,context.bandwidthGrant,context.registrationGrant,context.bridgeGrant,context.hsgqGrant,context.zteOnuGrant,context.hiosoGrant].some(Boolean)&&(readCooldown.get(olt.id)||0)<=Date.now();
   if(context.cliQueue){
-    try{await acquireQueuedOlt(olt.id);}catch(error){if(ponWrite||pnpWrite||bandwidthWrite||registrationWrite||bridgeWrite)return{success:false,submitted:false,verified:false,error:error.message,outputs:[],completedCommands:0,failedCommandIndex:-1,cliStage:'queue'};throw error;}
+    try{parallelRead=await acquireQueuedOlt(olt.id,parallelRead);}catch(error){if(ponWrite||pnpWrite||bandwidthWrite||registrationWrite||bridgeWrite)return{success:false,submitted:false,verified:false,error:error.message,outputs:[],completedCommands:0,failedCommandIndex:-1,cliStage:'queue'};throw error;}
   }else if(!claimOlt(olt.id)){if(ponWrite||pnpWrite||bandwidthWrite||registrationWrite||bridgeWrite)return{success:false,submitted:false,verified:false,error:'Akses OLT sedang digunakan',outputs:[]};throw new Error('Akses OLT sedang digunakan');}
   if(saving||onuWrite)context.hiosoGrant.used=true;
+  const started=performance.now(),pause=()=>{readCooldown.set(olt.id,Date.now()+60000);while(readCooldown.size>64)readCooldown.delete(readCooldown.keys().next().value);},complete=result=>{if(parallelRead&&(!result.success||performance.now()-started>6000))pause();return result;};
   try{
     remaining();
-    if(context.transports.commands)return await context.transports.commands({olt,password,commands,timeoutMs:Math.min(timeoutMs||12000,remaining())});
+    if(context.beforeCliSession){await context.beforeCliSession();remaining();}
+    if(context.transports.commands)return complete(await context.transports.commands({olt,password,commands,timeoutMs:Math.min(timeoutMs||12000,remaining())}));
     if(olt.protocol==='ssh'){
       const{Client}=await import('ssh2');remaining();
-      return await shellSession({olt,password,commands,timeoutMs},({finish,ready,dispose})=>{const connection=new Client(),cleanup=()=>connection.destroy();dispose(cleanup);connection.on('error',()=>finish('Koneksi SSH vendor gagal'));connection.on('close',()=>finish('Sesi SSH vendor berakhir'));connection.on('ready',()=>connection.shell({term:'vt100'},(error,stream)=>{if(error)return finish('Shell SSH vendor gagal');ready(stream,cleanup,true);stream.write('\n');}));connection.connect({host:olt.host,port:Number(olt.port),username:olt.username,password,readyTimeout:Math.min(5000,remaining())});});
+      return complete(await shellSession({olt,password,commands,timeoutMs},({finish,ready,dispose})=>{const connection=new Client(),cleanup=()=>connection.destroy();dispose(cleanup);connection.on('error',()=>finish('Koneksi SSH vendor gagal'));connection.on('close',()=>finish('Sesi SSH vendor berakhir'));connection.on('ready',()=>connection.shell({term:'vt100'},(error,stream)=>{if(error)return finish('Shell SSH vendor gagal');ready(stream,cleanup,true);stream.write('\n');}));connection.connect({host:olt.host,port:Number(olt.port),username:olt.username,password,readyTimeout:Math.min(5000,remaining())});}));
     }
-    return await shellSession({olt,password,commands,timeoutMs},({finish,ready})=>{const child=spawn('telnet',[olt.host,String(olt.port)],{stdio:'pipe'});child.on('error',()=>finish('Klien Telnet belum tersedia'));child.on('close',()=>finish('Sesi Telnet vendor berakhir'));child.stderr.on('data',()=>{});child.stdin.on('error',()=>finish('Sesi Telnet vendor terputus'));const stream=child.stdout;stream.write=value=>child.stdin.write(value);ready(stream,()=>child.kill());});
-  }finally{releaseOlt(olt.id);}
+    return complete(await shellSession({olt,password,commands,timeoutMs},({finish,ready})=>{const child=spawn('telnet',[olt.host,String(olt.port)],{stdio:'pipe'});child.on('error',()=>finish('Klien Telnet belum tersedia'));child.on('close',()=>finish('Sesi Telnet vendor berakhir'));child.stderr.on('data',()=>{});child.stdin.on('error',()=>finish('Sesi Telnet vendor terputus'));const stream=child.stdout;stream.write=value=>child.stdin.write(value);ready(stream,()=>child.kill());}));
+  }catch(error){if(parallelRead)pause();throw error;}finally{if(parallelRead&&context.cliQueue)releaseRead(olt.id);else releaseOlt(olt.id);}
 }
 export const executeProbeCommands=executeOltCommands;
-export const isBusy=id=>busy.has(id);
+export const isBusy=id=>busy.has(id)||readers.has(id);

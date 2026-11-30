@@ -16,12 +16,13 @@ test('OMCI editor reads real equipment identity, hides private WAN/WiFi config a
     const sample = { ...model(), ...row }; assert.equal(inspected(sample).model, row.model);
   }
 });
-test('invalid/ambiguous targets, offline/config failures, unverified model/firmware and truncated data fail closed', () => {
+test('invalid/ambiguous targets, offline/unknown config state, unverified model/firmware and truncated data fail closed', () => {
   for (const extra of [{ address: '1/1/13:129' }, { address: '1/1/13:1;reboot' }, { serialNumber: 'bad' }]) assert.throws(() => bridge.target({ ...selection(model()), ...extra }));
-  for (const extra of [{ firmware: 'V9' }, { online: false }, { config: 'failed' }, { eth: 0 }, { vendor: 'N/A' }, { model: 'N/A' }]) assert.throws(() => inspected({ ...model(), ...extra }));
+  for (const extra of [{ firmware: 'V9' }, { online: false }, { config: 'unknown' }, { eth: 0 }, { vendor: 'N/A' }, { model: 'N/A' }]) assert.throws(() => inspected({ ...model(), ...extra }));
   const state = model(), raw = response(bridge.readCommands(selection(state)), state);
   for (const change of [r => r.outputs.pop(), r => r.outputs.push(r.outputs[2]), r => { r.outputs.find(x => x.command.includes('by sn')).stdout += '\ngpon-onu_1/1/1:9'; }, r => { r.outputs.find(x => x.command.startsWith('show onu running')).stdout = 'pon-onu-mng gpon-onu_1/1/13:1\ntruncated'; }]) { const copy = structuredClone(raw); change(copy); assert.throws(() => bridge.inspect(copy, selection(state))); }
 });
+test('manual LAN/WiFi editing remains available when native OMCI state is fail, without removing management protection',()=>{for(const config of['fail','failed']){const m={...model(),config},state=inspected(m),view=bridge.publicState(state);assert.equal(view.configState,config);assert(view.ports[3].editable);assert(bridge.build(state,input(m)));assert.deepEqual(view.protectedVlans,[100]);}});
 test('only selected existing service VLANs and one real UNI can be changed; management and advanced bindings are held', () => {
   const state = inspected(model());
   for (const extra of [{ port: 'eth_0/5' }, { port: 'eth_1/1' }, { port: 'eth_0/4\nreboot' }, { vlans: [100] }, { vlans: [200] }, { vlans: [101, 101] }, { vlans: ['101'] }, { vlans: [] }, { mode: 'transparent' }, { mode: 'access' }, { address: '1/1/1:1' }]) assert.throws(() => bridge.build(state, { ...input(model()), ...extra }));

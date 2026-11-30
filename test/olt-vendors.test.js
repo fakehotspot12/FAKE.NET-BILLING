@@ -62,6 +62,13 @@ test('safe CLI reads use existing billing secrets and controlled transport',asyn
  const[,context,transport]=await vendors.loadLibrary(),{data,device}=fixture('huawei',{cliProtocol:'ssh'});let seen;
  await context.withContext(data,device,()=>transport.executeOltCommands({olt:vendors.legacyDevice(device),password:context.decryptSecret(device.cliPasswordEnc),commands:['enable','display version']}),{transports:{commands:async input=>{seen=input;return{success:true,outputs:[]};}}});assert.equal(seen.password,'unit-password');assert.equal(seen.olt.protocol,'ssh');assert.equal(seen.olt.port,22);
 });
+test('authorized native operations honor their explicit budget without extending ordinary read budgets',async()=>{
+ const[,context]=await vendors.loadLibrary(),{data,device}=fixture('zte');await context.withContext(data,device,()=>{assert(context.remaining()>23000);assert(context.remaining()<=24000);},{timeoutMs:24000,registrationActionAllowed:true});await context.withContext(data,device,()=>{assert(context.remaining()<=18000);},{timeoutMs:24000});await context.withContext(data,device,()=>{assert(context.remaining()<=30000);},{timeoutMs:90000,bridgeActionAllowed:true});
+});
+test('duplicate CLI endpoints are rejected even if their SNMP ports differ',async()=>{
+ const f=fixture('zte');assert.throws(()=>olt.validateDevice(f.data,{name:'Duplicate',host:f.device.host,vendor:'zte',community:'unit',port:162,cliEnabled:true,cliUsername:'unit',cliPassword:'unit',cliPort:f.device.cliPort}),/Koneksi CLI/);
+ f.data.oltDevices.push({...f.device,id:'legacy-duplicate',port:162});const[,context,transport]=await vendors.loadLibrary();let calls=0;await assert.rejects(context.withContext(f.data,f.device,()=>transport.executeOltCommands({olt:vendors.legacyDevice(f.device),commands:['show version-running']}),{transports:{commands:async()=>{calls++;}}}),{status:409});assert.equal(calls,0);
+});
 test('CLI session closes its resource once on pre-login failure, success, and confirmation rejection',async()=>{
  const[,context,transport]=await vendors.loadLibrary(),{PassThrough}=require('node:stream'),{data,device}=fixture();
  for(const mode of ['error','success','confirm']){let closed=0,writes=[];
