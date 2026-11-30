@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const pnp = require('./olt-zte-pnp');
 const profiles = require('./olt-zte-profiles');
 const vendors = require('./olt-vendors');
-const plans = new Map(), pending = new Map(), writes = new Set(), cache = new Map(), attempts = new Map(), loading = new Map();
+const plans = new Map(), pending = new Map(), writes = new Set(), cache = new Map(), attempts = new Map(), loading = new Map(), ssidCache = new Map();
 const PLAN_MS = 120000, CACHE_MS = 30000;
 const fail = (message, status = 409) => { throw Object.assign(Error(message), { status }); };
 const hash = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -25,6 +25,20 @@ function readCommands(unit, kind = 'lan') {
     'show gpon remote-onu capability ' + iface, 'show running-config interface ' + iface,
     'show onu running config ' + iface,
     ...queries.map(query => 'show gpon remote-onu ' + query + ' ' + iface)];
+}
+function ssidReadCommands(unit) {
+  const iface='gpon-onu_'+unit.address;
+  return ['enable','terminal length 0','show gpon onu by sn '+unit.serialNumber,
+    'show gpon onu detail-info '+iface,'show gpon remote-onu equip '+iface,
+    'show gpon remote-onu capability '+iface,'show gpon remote-onu ssid info '+iface];
+}
+function requireReadResult(result) {
+  if(result.success)return;
+  const error=String(result.error||'');
+  if(/antrean|sedang digunakan/i.test(error))fail('CLI sedang dipakai operasi lain. Tunggu proses selesai lalu baca ulang.',429);
+  if(/login.*ditolak/i.test(error))fail('Login CLI OLT ditolak. Periksa akun CLI pada pengaturan OLT.',502);
+  if(/belum didukung firmware/i.test(error))fail('Perintah OMCI untuk antarmuka ini belum didukung firmware OLT. Konfigurasi tidak diubah.',422);
+  fail('Antarmuka ONU belum dapat dibaca. Periksa koneksi dan baca ulang setelah proses OLT selesai.',503);
 }
 function output(result, command, last = false) {
   const rows = (result.outputs || []).filter(row => row.command === command);
@@ -94,13 +108,7 @@ function management(lines, definitions, kind) {
   return { ports, other, services, protectedVlans: [...protectedVlans].sort((a, b) => a - b) };
 }
 function inspect(result, selection, last = false, requestedKind = 'lan') {
-  if (!result.success) {
-    const error = String(result.error || '');
-    if (/antrean|sedang digunakan/i.test(error)) fail('CLI sedang dipakai operasi lain. Tunggu proses selesai lalu baca ulang.', 429);
-    if (/login.*ditolak/i.test(error)) fail('Login CLI OLT ditolak. Periksa akun CLI pada pengaturan OLT.', 502);
-    if (/belum didukung firmware/i.test(error)) fail('Perintah OMCI untuk antarmuka ini belum didukung firmware OLT. Konfigurasi tidak diubah.', 422);
-    fail('Antarmuka ONU belum dapat dibaca. Periksa koneksi dan baca ulang setelah proses OLT selesai.', 503);
-  }
+  requireReadResult(result);
   const kind = interfaceKind(requestedKind), unit = target(selection), get = query => output(result, query, last), iface = 'gpon-onu_' + unit.address;
   for (const command of readCommands(unit, kind)) get(command);
   const version = get('show version-running'), firmwares = [...version.matchAll(/^\d+\/\d+\/\d+\s+\S+\s+MVR\s+(\S+)/gm)].map(row => row[1]);
@@ -146,12 +154,30 @@ function inspect(result, selection, last = false, requestedKind = 'lan') {
 }
 const proof = state => hash(state);
 function publicState(state, at = Date.now()) {
-  return { target: state.target, kind: state.kind, model: state.model, vendor: state.vendor, configState:state.configState, ethernet: state.ethernet, wifi: state.wifi,
+  return { target: state.target, kind: state.kind, model: state.model, vendor: state.vendor, configState:state.configState, ethernet: state.ethernet, wifi: state.wifi, bindingAvailable:true,
     ports: state.ports.map(port => ({ ...structuredClone(port), editable: editable(state, port), ...protection(state, port) })),
     vlans: state.vlans.filter(id => !state.protectedVlans.includes(id)), protectedVlans: [...state.protectedVlans],
     services:state.servicePorts.filter(row=>state.vlans.includes(row.userVlan)&&!state.protectedVlans.includes(row.userVlan)).map(row=>({id:row.id,gem:row.gem,userVlan:row.userVlan,vlan:row.vlan})),
     ...(state.kind === 'wlan' && !state.ports.length ? { unavailableReason: 'Modem belum melaporkan pemetaan SSID melalui OMCI. Konfigurasi WiFi tetap dapat diperiksa melalui ACS.' } : {}),
     checkedAt: new Date(at).toISOString() };
+}
+function ssidView(result, selection, at=Date.now()) {
+  requireReadResult(result);
+  const unit=target(selection),iface='gpon-onu_'+unit.address,get=query=>output(result,query);
+  const positions=require('./olt-zte-registration').bySerial(get('show gpon onu by sn '+unit.serialNumber),unit.serialNumber),detail=get('show gpon onu detail-info '+iface);
+  const values=label=>[...detail.matchAll(new RegExp('^[ \\t]*'+label+'[ \\t]*:[ \\t]*([^\\r\\n]*)','gim'))].map(row=>row[1].trim());
+  if(positions.length!==1||positions[0]!==unit.address||JSON.stringify(values('ONU interface'))!==JSON.stringify([iface])||JSON.stringify(values('Serial number').map(value=>value.toUpperCase()))!==JSON.stringify([unit.serialNumber]))fail('SN berpindah, ganda, atau berbeda dari ONU terpilih.');
+  if(field(detail,'Phase state').toLowerCase()!=='working')fail('ONU belum online pada pembacaan langsung OLT. Periksa status terbaru modem.');
+  const equipment=get('show gpon remote-onu equip '+iface),capability=get('show gpon remote-onu capability '+iface),text=get('show gpon remote-onu ssid info '+iface),wifiText=field(capability,'WIFI UNI number');
+  const wifi=/^\d+$/.test(wifiText)&&Number(wifiText)<=32?Number(wifiText):null,ethernet=Number(field(capability,'Ethernet UNI number').match(/^([1-8])\b/)?.[1])||0;
+  const vendor=field(equipment,'Vendor ID'),model=field(equipment,'Equipment ID').slice(0,80),omcc=field(equipment,'OMCC version'),configState=field(detail,'Config state').toLowerCase();
+  const unavailable=/%Code 63845-GPONRM\s*:\s*UNI does not exist\./i.test(text),mapping=unavailable?{ports:[]}:ssidMapping(text,32),named=mapping.ports.filter(port=>port.ssid&&port.protection!=='ssid-unmapped');
+  const mismatch=wifi===null||mapping.ports.length>(wifi||0),metadataReady=/^[A-Z0-9]{4}$/.test(vendor)&&model&&model!=='N/A'&&/^[a-f0-9]{2}$/i.test(omcc)&&ethernet>0&&['success','fail','failed'].includes(configState);
+  // These are display records only. Never place them in the binding proof cache.
+  const ports=(mismatch&&!named.length?[]:mapping.ports).map(port=>({...port,mode:'',vlan:null,filters:[],filterMode:null,editable:false,protection:port.protection||'binding-unverified',protectionReason:port.protection==='backhaul'?'SSID backhaul/mesh; hanya dapat dilihat.':port.protection==='ssid-unmapped'?'Nama SSID belum dilaporkan melalui OMCI.':'Binding VLAN belum diperiksa.'}));
+  const bindingReadAvailable=Boolean(!mismatch&&metadataReady&&named.some(port=>port.editable));
+  const unavailableReason=mismatch?'Laporan kapabilitas WiFi dan daftar SSID belum sesuai. Binding VLAN tetap terkunci.':!named.length?'Nama SSID belum dilaporkan melalui OMCI. WiFi tetap dapat diperiksa melalui ACS jika modem terhubung.':!metadataReady?'SSID terbaca; identitas perangkat untuk perubahan binding belum lengkap.':'SSID terbaca. Baca binding VLAN sebelum melakukan perubahan.';
+  return{target:unit,kind:'wlan',model:model&&model!=='N/A'?model:'Belum terbaca',vendor:/^[A-Z0-9]{4}$/.test(vendor)?vendor:'',configState,ethernet,wifi,ports,vlans:[],services:[],protectedVlans:[],readOnly:true,bindingAvailable:false,bindingReadAvailable,ssidStatus:mismatch?'capability-mismatch':named.length?'reported':'unreported',unavailableReason,checkedAt:new Date(at).toISOString()};
 }
 function advanced(state, port) {
   return state.other.some(line => line.split(/[ \t]+/).includes(port.name) && !(state.kind === 'wlan' && /^ssid\s/.test(line)));
@@ -286,10 +312,27 @@ async function run(data, device, unit, options, grant = null) {
 }
 async function read(data, device, actor, input, options = {}) {
   check(data, device, actor); const unit = target(input), kind = interfaceKind(input.kind), key = cacheKey(device, unit, kind);
+  if(input.section!==undefined&&input.section!=='ssid')fail('Bagian pembacaan antarmuka tidak valid.',400);
+  if(input.section==='ssid'){
+    if(kind!=='wlan')fail('Pembacaan SSID hanya untuk port WiFi.',400);
+    return readSsids(data,device,unit,input,options);
+  }
   const old = cache.get(key); if (input.force !== true && old && Date.now() - old.at < CACHE_MS) return publicState(old.state, old.at);
   await load(data, device, unit, { ...options, kind });
   const fresh = cache.get(key);
   return publicState(fresh.state, fresh.at);
+}
+async function readSsids(data,device,unit,input,options){
+  const key=cacheKey(device,unit,'wlan')+':ssid',old=ssidCache.get(key);
+  if(input.force!==true&&old&&Date.now()-old.at<CACHE_MS)return structuredClone(old.view);
+  if(loading.has(key))return structuredClone(await loading.get(key));
+  if(Date.now()-(attempts.get(key)||0)<3000)fail('Tunggu sebentar sebelum membaca ulang SSID.',429);
+  attempts.set(key,Date.now());while(attempts.size>64)attempts.delete(attempts.keys().next().value);reserve(device,true);
+  const task=(async()=>{
+    const[,context,transport]=await vendors.loadLibrary(),raw=await context.withContext(data,device,()=>transport.executeOltCommands({olt:vendors.legacyDevice(device),password:context.decryptSecret(device.cliPasswordEnc),commands:ssidReadCommands(unit),timeoutMs:8000}),{...(options.transportOptions||{}),allowZteDevRead:options.explicitDevAccess===true,cliQueue:true,timeoutMs:8000});
+    const at=Date.now(),view=ssidView(raw,unit,at);ssidCache.set(key,{view,at});while(ssidCache.size>32)ssidCache.delete(ssidCache.keys().next().value);return view;
+  })();loading.set(key,task);
+  try{return structuredClone(await task);}finally{loading.delete(key);release(device);}
 }
 async function load(data, device, unit, options) {
   const key = cacheKey(device, unit, options.kind);
@@ -331,6 +374,7 @@ async function execute(data, device, actor, input, options = {}) {
   if (process.env.MIGRATION_MODE === '1' && options.explicitDevAccess !== true) fail('Dev memerlukan izin perubahan perangkat yang eksplisit.');
   reserve(device); writes.add(device.id); plan.used = true;
   try {
+    for(const key of ssidCache.keys())if(key.startsWith(pnp.signature(device)+':'))ssidCache.delete(key);
     require('./olt-zte-view').invalidate(device);let result,admissionError;
     try { result = await run(data, device, plan.value.target, {...options,transportOptions:{...(options.transportOptions||{}),beforeCliSession:async()=>{try{if(plan.expires<Date.now())fail('Rencana binding kedaluwarsa');check(data,device,actor);await options.beforeSend(plan.value);}catch(error){admissionError=error;throw error;}}}}, authorize(plan.state, plan.value)); } catch { if(admissionError)throw admissionError;result = { success: false, submitted: null }; }
     let actual;
@@ -344,4 +388,4 @@ async function execute(data, device, actor, input, options = {}) {
     return structuredClone(plan.result);
   } finally { writes.delete(device.id); release(device); }
 }
-module.exports = { target, readCommands, inspect, ssidMapping, publicState, build, mutations, writeCommands, authorize, verifyStep, verifyResult, read, prepare, execute, isBusy: id => pending.has(id), isMutating: id => writes.has(id), PLAN_MS };
+module.exports = { target, readCommands, ssidReadCommands, inspect, ssidView, ssidMapping, publicState, build, mutations, writeCommands, authorize, verifyStep, verifyResult, read, prepare, execute, isBusy: id => pending.has(id), isMutating: id => writes.has(id), PLAN_MS };

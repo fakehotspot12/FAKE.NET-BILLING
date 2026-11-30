@@ -11,6 +11,36 @@ function sample() {
   ] };
 }
 const inspected = state => bridge.inspect(response(bridge.readCommands(selection(state), 'wlan'), state), selection(state), false, 'wlan');
+test('SSID-only view reads no VLAN/configuration commands and never provides a binding proof',async()=>{
+ const{data,device,actor}=fixture(),state=sample(),seen=[],options={transportOptions:{transports:{commands:async({commands})=>{seen.push(commands);assert(commands.every(command=>!/vlan|running.config|configure terminal/.test(command)));return response(commands,state);}}}};
+ const view=await bridge.read(data,device,actor,{...selection(state),kind:'wlan',section:'ssid'},options);
+ assert.equal(seen.length,1);assert.equal(seen[0].length,7);assert.equal(view.ports[1].ssid,'Guest 5G');assert(view.readOnly);assert.equal(view.bindingAvailable,false);assert.equal(view.bindingReadAvailable,true);assert(view.ports.every(port=>!port.editable));assert(!JSON.stringify(view).includes('private-guest-key'));assert.deepEqual(view.vlans,[]);
+});
+test('zero or missing WiFi capacity with blank default rows is informational, never an invented usable port',()=>{
+ for(const wifiCount of[0,undefined]){const state={...sample(),wifiCount:0};state.ssids=state.ssids.map(row=>({...row,ssid:''}));const raw=response(bridge.ssidReadCommands(selection(state)),state);if(wifiCount===undefined)raw.outputs.find(row=>row.command.includes('capability')).stdout='Ethernet UNI number: 4\nOLT#';const view=bridge.ssidView(raw,selection(state));assert.equal(view.ssidStatus,'capability-mismatch');assert.deepEqual(view.ports,[]);assert.equal(view.bindingReadAvailable,false);assert(view.unavailableReason.includes('kapabilitas'));}
+ const state={...sample(),wifiCount:0},view=bridge.ssidView(response(bridge.ssidReadCommands(selection(state)),state),selection(state));assert.equal(view.ports.length,2);assert(view.ports.every(port=>!port.editable));assert(!view.bindingReadAvailable);
+});
+test('SSID display preserves unknown radio bands and backhaul protection without a bulk VLAN query',()=>{
+ const state=sample();state.ssids[0].ssid='Backhaul';delete state.ssids[1].band;
+ const view=bridge.ssidView(response(bridge.ssidReadCommands(selection(state)),state),selection(state));assert.equal(view.ports[0].protection,'backhaul');assert.equal(view.ports[1].band,'');assert(view.ports.every(port=>!port.editable));assert(view.bindingReadAvailable);
+ const absent=bridge.ssidView(response(bridge.ssidReadCommands(selection(model())),model()),selection(model()));assert.equal(absent.ssidStatus,'unreported');assert.deepEqual(absent.ports,[]);assert(!absent.bindingReadAvailable);
+});
+test('SSID display rejects wrong/duplicate identity, offline state, malformed SSIDs and missing responses',()=>{
+ for(const change of[r=>r.outputs.find(x=>x.command.includes('detail-info')).stdout+='\nSerial number: HWTC11223344',r=>r.outputs.find(x=>x.command.includes('by sn')).stdout+='\ngpon-onu_1/1/1:9',r=>r.outputs.find(x=>x.command.includes('detail-info')).stdout=r.outputs.find(x=>x.command.includes('detail-info')).stdout.replace('working','OffLine'),r=>r.outputs.find(x=>x.command.includes('ssid info')).stdout='Interface: wifi_0/1\nName: secret\nInterface: wifi_0/1\nName: duplicate',r=>r.outputs.pop()]){const state=sample(),raw=response(bridge.ssidReadCommands(selection(state)),state);change(raw);assert.throws(()=>bridge.ssidView(raw,selection(state)));}
+});
+test('SSID display cache coalesces requests and cannot bypass current access or authorize a binding',async()=>{
+ const{data,device,actor}=fixture(),state=sample();let calls=0;const options={transportOptions:{transports:{commands:async({commands})=>{calls++;await new Promise(resolve=>setTimeout(resolve,5));return response(commands,state);}}}};
+ const input={...selection(state),kind:'wlan',section:'ssid'},values=await Promise.all(Array.from({length:12},()=>bridge.read(data,device,actor,input,options)));assert.equal(calls,1);values[0].ports[0].ssid='changed';assert.equal(values[1].ports[0].ssid,'Private Network');await bridge.read(data,device,actor,input,options);assert.equal(calls,1);
+ actor.active=false;await assert.rejects(bridge.read(data,device,actor,input,options));actor.active=true;
+ const bad={...options,transportOptions:{transports:{commands:async()=>({success:false,error:'Perintah vendor belum didukung firmware',outputs:[]})}}};await assert.rejects(bridge.prepare(data,device,actor,{...selection(state),kind:'wlan',port:'wifi_0/5',mode:'access',vlans:[101]},bad),failure=>failure.status===422);assert.equal(calls,1);
+});
+test('SSID display refresh, invalid sections and transport errors do not contaminate LAN cache',async t=>{
+ const{data,device,actor}=fixture(),state=sample();let calls=0;const options={transportOptions:{transports:{commands:async({commands})=>{calls++;return response(commands,state);}}}},input={...selection(state),kind:'wlan',section:'ssid'};
+ await bridge.read(data,device,actor,input,options);state.ssids[1].ssid='Updated Guest';const now=Date.now();t.mock.method(Date,'now',()=>now+4000);const fresh=await bridge.read(data,device,actor,{...input,force:true},options);assert.equal(calls,2);assert.equal(fresh.ports[1].ssid,'Updated Guest');
+ await assert.rejects(bridge.read(data,device,actor,{...input,kind:'lan'},options),{status:400});await assert.rejects(bridge.read(data,device,actor,{...input,section:'invalid'},options),{status:400});
+ const lan=await bridge.read(data,device,actor,selection(state),options);assert.equal(lan.ports.length,4);assert(lan.bindingAvailable);
+ for(const[error,status]of[['Login CLI vendor ditolak',502],['Batas waktu pembacaan vendor terlampaui',503],['Perintah vendor belum didukung firmware',422]])assert.throws(()=>bridge.ssidView({success:false,error,outputs:[]},selection(state)),{status});
+});
 test('WLAN maps actual reported sparse OMCI SSID identities, never index or a 5G name', () => {
   const state = inspected(sample()), view = bridge.publicState(state), value = bridge.build(state, input(sample()));
   assert.equal(view.kind, 'wlan'); assert.equal(view.ports.length, 2); assert.equal(view.ports[1].name, 'wifi_0/5'); assert.equal(view.ports[1].band, '2.4');

@@ -2,6 +2,19 @@
 
 Semua perubahan penting FAKE.NET Billing dicatat di file ini.
 
+## [4.8.1] - 2026-11-30
+
+### Fixed
+
+- Memperbaiki pemilihan parameter password WiFi ketika firmware menyimpan passphrase pada parameter PreSharedKey, bukan alias KeyPassphrase yang kosong. Editor GenieACS dan WifiKu menggunakan pemilihan parameter yang sama; nilai PSK heksadesimal tidak ditampilkan sebagai password asli.
+- Memvalidasi parameter asli, indeks SSID, hak tulis dan proteksi backhaul sebelum mengirim perubahan WiFi. Perubahan pada modem yang sama tetap bergantian, tanpa mengulang otomatis perintah yang gagal atau belum pasti hasilnya.
+- Memisahkan pembacaan SSID OMCI dari binding VLAN agar daftar WiFi tidak menunggu seluruh konfigurasi VLAN. Informasi yang belum didukung modem tidak lagi ditampilkan sebagai kegagalan konfigurasi; indeks dan nama SSID tidak ditebak.
+- Mempertahankan daftar SSID ketika pembacaan binding VLAN gagal, dengan aksi tulis tetap terkunci sampai identitas dan binding terverifikasi. Pembacaan SSID memakai cache singkat dan permintaan bersamaan digabung.
+
+### Maintenance
+
+- Paket instalasi dan pembaruan mencakup modul serta pengujian WiFi/OMCI, tanpa perubahan dependensi, data pelanggan, password WiFi, konfigurasi operasional atau Virtual Parameters GenieACS.
+
 ## [4.8.0] - 2026-11-30
 
 ### Improved

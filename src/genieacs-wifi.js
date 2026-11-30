@@ -288,23 +288,28 @@ function fiberHomePasswordValues(path = '', config = {}, password = '') {
   return passwordValues(path, config, password);
 }
 
-function passwordValues(path = '', config = {}, password = '', preferred = '') {
+function passwordParameter(path = '', config = {}, preferred = '') {
   const candidates = [
     ['KeyPassphrase', config],
     ['PreSharedKey.1.KeyPassphrase', config.PreSharedKey?.['1']],
     ['X_HW_PreSharedKey', config],
     ['PreSharedKey.1.PreSharedKey', config.PreSharedKey?.['1']]
   ].filter(([key, source]) => writableParameter(source, key.split('.').at(-1)));
-  const populated = ([key, source]) => cleanText(rawValue(source[key.split('.').at(-1)])) !== '';
+  const usable=value=>{const text=cleanText(value);return text.length>=8&&text.length<=63&&!/^[*xX\u2022\u25cf]+$/.test(text);};
+  const populated = ([key, source]) => usable(rawValue(source[key.split('.').at(-1)]));
   const passphrase = ([key]) => /Passphrase|X_HW_PreSharedKey/.test(key);
   const preferredPassphrase = candidate => `${path}.${candidate[0]}` === preferred && passphrase(candidate);
   const selected = candidates.find(candidate => preferredPassphrase(candidate) && populated(candidate))
     || candidates.find(candidate => passphrase(candidate) && populated(candidate))
+    || candidates.find(candidate => !passphrase(candidate) && populated(candidate))
     || candidates.find(preferredPassphrase)
-    || candidates.find(passphrase)
-    || candidates[0];
+    || candidates.find(passphrase);
   if (!selected) throw new Error('Parameter password WiFi yang dapat ditulis belum tersedia');
-  return [parameterValue(`${path}.${selected[0]}`, password)];
+  return `${path}.${selected[0]}`;
+}
+
+function passwordValues(path = '', config = {}, password = '', preferred = '') {
+  return [parameterValue(passwordParameter(path,config,preferred), password)];
 }
 
 function securityValues(device = {}, path = '', config = {}, security = 'none', password = '') {
@@ -518,6 +523,7 @@ module.exports = {
     readableSlot,
     primarySsidIndexes,
     passwordValues,
+    passwordParameter,
     validateSsid,
     assertUniqueSsid,
     writableParameter,

@@ -932,7 +932,8 @@ test('update fallback summary avoids stale changelog when update exists', () => 
   assert.match(summary, /belum bisa dibaca atau belum diperbarui/);
 });
 
-test('deleting radius user removes linked member but keeps transaction history', () => {
+test('deleting radius user removes linked member but keeps transaction history', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-07-15T04:00:00Z') });
   const data = createDefaultStore();
   const customer = {
     id: 'cus-radius-1',

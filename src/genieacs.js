@@ -1012,7 +1012,7 @@ function readableWifiPasswordState(device = {}, index = 0) {
     if (!state.exists) continue;
     if (!firstExisting) firstExisting = state;
     const value = cleanText(state.value);
-    if (value && !/^[*xX\u2022\u25cf]+$/.test(value)) return state;
+    if (value && !/^[*xX\u2022\u25cf]+$/.test(value) && !/^[A-Fa-f0-9]{64}$/.test(value)) return state;
   }
   return firstExisting
     ? { ...firstExisting, value: '' }
@@ -1288,7 +1288,8 @@ function fallbackWifiNetworkFromVirtual(device = {}, band = '2.4G', ssidPath = '
   const selected = candidates[0];
   if (!selected) return null;
   const password = readableWifiPasswordState(device, selected.index);
-  const passwordParameter = password.path || wifiPasswordParameterCandidates(selected.index)[0] || '';
+  let passwordParameter='',passwordWritable=false;
+  try{passwordParameter=genieAcsWifi._internal.passwordParameter(selected.base,genieAcsWifi.wlanConfiguration(device,selected.index)||{},password.path);passwordWritable=true;}catch{}
   const securityValues = [
     getPathState(device, `${selected.base}.BeaconType`).value,
     getPathState(device, `${selected.base}.BasicAuthenticationMode`).value,
@@ -1306,7 +1307,7 @@ function fallbackWifiNetworkFromVirtual(device = {}, band = '2.4G', ssidPath = '
     enableParameter: selected.enable.path || `${selected.base}.Enable`,
     password: password.value,
     passwordParameter,
-    passwordWritable: password.writable,
+    passwordWritable,
     securityText: securityValues.join(' / '),
     securityEnabled: wifiSecurityEnabled(device, selected.base, password),
     clients: normalizeCount(selected.clients.value),
@@ -1330,7 +1331,8 @@ function normalizeWifiNetworks(device = {}) {
       ? truthyWifiValue(enable.value)
       : (status.exists ? truthyWifiValue(status.value) : true);
     const password = readableWifiPasswordState(device, index);
-    const passwordParameter = password.path || wifiPasswordParameterCandidates(index)[0] || '';
+    let passwordParameter='',passwordWritable=false;
+    try{passwordParameter=genieAcsWifi._internal.passwordParameter(base,genieAcsWifi.wlanConfiguration(device,index)||{},password.path);passwordWritable=true;}catch{}
     const securityValues = [
       getPathState(device, `${base}.BeaconType`).value,
       getPathState(device, `${base}.BasicAuthenticationMode`).value,
@@ -1352,7 +1354,7 @@ function normalizeWifiNetworks(device = {}) {
       enableParameter: enable.path,
       password: securityEnabled ? password.value : '',
       passwordParameter,
-      passwordWritable: password.writable,
+      passwordWritable,
       securityText,
       securityEnabled,
       clients: normalizeCount(clients.value),
@@ -3252,21 +3254,22 @@ async function deleteDevice(settings = {}, deviceId = '') {
 async function setWifiPassword(settings = {}, deviceId = '', password = '', parameter = '') {
   const cfg = normalizeSettings(settings);
   const cleanPassword = cleanText(password);
-  if (cleanPassword.length < 8) {
-    throw new Error('Password WiFi minimal 8 karakter');
+  if (cleanPassword.length < 8 || cleanPassword.length > 63 || /[\x00-\x1f\x7f]/.test(cleanPassword)) {
+    throw new Error('Password WiFi wajib 8-63 karakter tanpa karakter kontrol');
   }
   const param = cleanText(parameter) || cfg.wifiPasswordParameters[0];
   if (!param) {
     throw new Error('Parameter password WiFi GenieACS belum diatur');
   }
-  const index = param.match(/^InternetGatewayDevice\.LANDevice\.1\.WLANConfiguration\.(\d+)\./)?.[1];
-  if (index) genieAcsWifi.assertCustomerWlan(await getRawDevice(settings, deviceId, { refresh: true }) || {}, Number(index));
-  const result = await task(cfg, deviceId, {
-    name: 'setParameterValues',
-    parameterValues: [[param, cleanPassword, 'xsd:string']]
+  const base=wifiBaseFromPasswordParameter(param),index=Number(base.split('.').at(-1));
+  return withDeviceMutationLock(deviceId,'Konfigurasi WiFi',async()=>{
+    const raw=await getRawDevice(settings,deviceId,{refresh:true});if(!raw)throw new Error('Perangkat GenieACS tidak ditemukan');
+    genieAcsWifi.assertCustomerWlan(raw,index);const config=genieAcsWifi.wlanConfiguration(raw,index)||{};
+    if(!genieAcsWifi._internal.populatedWlan(config))throw new Error('Slot SSID belum terbaca dari modem. Tunggu inform modem sebelum mengubah WiFi.');
+    const values=genieAcsWifi._internal.passwordValues(base,config,cleanPassword,param);
+    const result=await task(cfg,deviceId,{name:'setParameterValues',parameterValues:values});
+    clearDeviceListCache();await assertNoTaskFault(cfg,deviceId,result,'Password WiFi');return result;
   });
-  clearDeviceListCache();
-  return result;
 }
 
 async function setWifiSsid(settings = {}, deviceId = '', ssid = '', band = '2.4g', parameter = '') {
@@ -3486,16 +3489,17 @@ async function assertWifiOpenBeforeEnable(settings = {}, deviceId = '', base = '
 }
 
 async function setWifiSsidAndOptionalPassword(settings = {}, deviceId = '', payload = {}) {
-  const cleanSsid = cleanText(payload.ssid);
-  if (cleanSsid.length < 1 || cleanSsid.length > 32) {
-    throw new Error('Nama WiFi/SSID wajib 1-32 karakter');
-  }
+  const cleanSsid = genieAcsWifi._internal.validateSsid(payload.ssid);
+  return withDeviceMutationLock(deviceId,'Konfigurasi WiFi',async()=>{
   const raw = await getRawDevice(settings, deviceId, { refresh: true });
+  if(!raw)throw new Error('Perangkat GenieACS tidak ditemukan');
   const ssidParameter = assertWifiParameter(payload.ssidParameter || payload.parameter, ['.SSID']);
   const base = wifiBaseFromSsidParameter(ssidParameter);
   const index = Number(base.match(/\.WLANConfiguration\.(\d+)$/)?.[1] || 0);
   const config = genieAcsWifi.wlanConfiguration(raw || {}, index) || {};
   genieAcsWifi.assertCustomerWlan(raw || {}, index);
+  if(!genieAcsWifi._internal.populatedWlan(config))throw new Error('Slot SSID belum terbaca dari modem. Tunggu inform modem sebelum mengubah WiFi.');
+  genieAcsWifi._internal.assertUniqueSsid(raw,index,cleanSsid);
   const currentSecurityEnabled = wifiSecurityEnabled(raw || {}, base, readableWifiPasswordState(raw || {}, index));
   const passwordParameterPattern = /\.(KeyPassphrase|PreSharedKey|X_HW_PreSharedKey)(\.|$)/;
   const values = [
@@ -3507,7 +3511,7 @@ async function setWifiSsidAndOptionalPassword(settings = {}, deviceId = '', payl
   }
   const cleanPassword = cleanText(payload.password);
   if (cleanPassword) {
-    if (cleanPassword.length < 8 || cleanPassword.length > 63) {
+    if (cleanPassword.length < 8 || cleanPassword.length > 63 || /[\x00-\x1f\x7f]/.test(cleanPassword)) {
       throw new Error('Password WPA/WPA2 wajib 8-63 karakter');
     }
     const passwordParameter = assertWifiParameter(payload.passwordParameter, [
@@ -3523,12 +3527,20 @@ async function setWifiSsidAndOptionalPassword(settings = {}, deviceId = '', payl
       .filter(([name]) => !passwordParameterPattern.test(name) && currentSecurityEnabled !== true);
     values.push(...securityValues, ...genieAcsWifi._internal.passwordValues(base, config, cleanPassword, passwordParameter));
   }
+  const writableValues=values.filter(([name,value])=>{
+    const current=getPathState(raw,name),meta=pathNode(raw,name),same=/\.(Enable|RadioEnabled)$/.test(name)?cleanText(current.value)!==''&&truthyWifiValue(current.value)===value:String(current.value)===String(value);
+    if(!current.exists||meta?._writable===false){if(!same)throw new Error('Parameter WiFi tidak dapat ditulis: '+name);return false;}
+    return !same;
+  });
+  if(!writableValues.length)return{ok:true,alreadyConfigured:true};
   const result = await task(settings, deviceId, {
     name: 'setParameterValues',
-    parameterValues: values
+    parameterValues: writableValues
   });
   clearDeviceListCache();
+  await assertNoTaskFault(settings,deviceId,result,'Konfigurasi WiFi');
   return result;
+  });
 }
 
 function assertPppUsernameParameter(path = '') {

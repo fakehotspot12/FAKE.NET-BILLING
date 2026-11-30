@@ -510,6 +510,29 @@ test('Huawei password writes use the populated passphrase, not a rejected empty 
   });
   assert.deepEqual(plan.values, [[`${base(1)}.PreSharedKey.1.KeyPassphrase`, 'replacement123', 'xsd:string']]);
 });
+test('Huawei password fallback prefers a populated passphrase-valued PSK leaf over empty aliases',()=>{
+ const raw=device(),config=raw.InternetGatewayDevice.LANDevice[1].WLANConfiguration[1];config.KeyPassphrase=leaf('');config.PreSharedKey[1].KeyPassphrase=leaf('');config.PreSharedKey[1].PreSharedKey=leaf('actualpass123');
+ const plan=acs._internal.wifiCredentialsPlan(raw,{ssid:'Main',ssidParameter:`${base(1)}.SSID`,password:'replacement123',passwordParameter:`${base(1)}.KeyPassphrase`,usePassword:true});
+ assert.deepEqual(plan.values,[[`${base(1)}.PreSharedKey.1.PreSharedKey`,'replacement123','xsd:string']]);const normal=acs.normalizeDevice(raw).wifiNetworks.find(row=>row.index===1);assert.equal(normal.password,'actualpass123');assert.equal(normal.passwordParameter,`${base(1)}.PreSharedKey.1.PreSharedKey`);
+});
+test('a raw 64-hex PSK is never displayed as the original password or sent a short passphrase',()=>{
+ const raw=device(),config=raw.InternetGatewayDevice.LANDevice[1].WLANConfiguration[1];delete config.KeyPassphrase;delete config.PreSharedKey[1].KeyPassphrase;
+ const normal=acs.normalizeDevice(raw).wifiNetworks.find(row=>row.index===1);assert.equal(normal.password,'');assert.equal(normal.passwordWritable,false);assert.equal(normal.passwordParameter,'');assert.throws(()=>wifi._internal.passwordValues(base(1),config,'replacement123'),/belum tersedia/);
+ config.PreSharedKey[1].KeyPassphrase=leaf('');assert.deepEqual(wifi._internal.passwordValues(base(1),config,'replacement123'),[[`${base(1)}.PreSharedKey.1.KeyPassphrase`,'replacement123','xsd:string']]);
+});
+test('password selection never adopts another index, a read-only leaf or a masked raw key',()=>{
+ const raw=device(),config=raw.InternetGatewayDevice.LANDevice[1].WLANConfiguration[1];config.KeyPassphrase._writable=false;config.PreSharedKey[1].KeyPassphrase._writable=false;config.PreSharedKey[1].PreSharedKey=leaf('********');assert.throws(()=>wifi._internal.passwordValues(base(1),config,'replacement123',`${base(5)}.KeyPassphrase`),/belum tersedia/);
+ config.PreSharedKey[1].KeyPassphrase=leaf('hidden writable');const value=wifi._internal.passwordValues(base(1),config,'replacement123',`${base(5)}.KeyPassphrase`);assert(value.every(([path])=>path.startsWith(`${base(1)}.`)));
+});
+test('legacy password action uses the same safe native path and rejects arbitrary or missing slots before writing',async t=>{
+ const raw=device(),config=raw.InternetGatewayDevice.LANDevice[1].WLANConfiguration[1];config.KeyPassphrase=leaf('');config.PreSharedKey[1].KeyPassphrase=leaf('');config.PreSharedKey[1].PreSharedKey=leaf('actualpass123');const calls=mockedAcs(t,raw);
+ await acs.setWifiPassword(cfg,raw._id,'replacement123',`${base(1)}.KeyPassphrase`);assert.deepEqual(calls.filter(row=>row.name==='setParameterValues').map(row=>row.parameterValues),[[[`${base(1)}.PreSharedKey.1.PreSharedKey`,'replacement123','xsd:string']]]);
+ await assert.rejects(acs.setWifiPassword(cfg,raw._id,'replacement123','InternetGatewayDevice.ManagementServer.Password'),/tidak valid/);await assert.rejects(acs.setWifiPassword(cfg,raw._id,'replacement123',`${base(99)}.KeyPassphrase`),/belum terbaca/);await assert.rejects(acs.setWifiPassword(cfg,raw._id,'too\nshort',`${base(1)}.KeyPassphrase`),/karakter/);assert.equal(calls.filter(row=>row.name==='setParameterValues').length,1);
+});
+test('WiFiKu edits retain the selected slot and use a populated native password leaf only',async t=>{
+ const raw=device(),config=raw.InternetGatewayDevice.LANDevice[1].WLANConfiguration[1],other=JSON.stringify(raw.InternetGatewayDevice.LANDevice[1].WLANConfiguration[5]);config.KeyPassphrase=leaf('');config.PreSharedKey[1].KeyPassphrase=leaf('');config.PreSharedKey[1].PreSharedKey=leaf('actualpass123');const calls=mockedAcs(t,raw);
+ await acs.setWifiSsidAndOptionalPassword(cfg,raw._id,{ssid:'Main',ssidParameter:`${base(1)}.SSID`,password:'replacement123',passwordParameter:`${base(1)}.KeyPassphrase`});assert.deepEqual(calls.filter(row=>row.name==='setParameterValues').map(row=>row.parameterValues),[[[`${base(1)}.PreSharedKey.1.PreSharedKey`,'replacement123','xsd:string']]]);assert.equal(JSON.stringify(raw.InternetGatewayDevice.LANDevice[1].WLANConfiguration[5]),other);
+});
 
 test('stale SSID selection cannot overwrite a slot that has been renamed meanwhile', () => {
   const raw = device();
