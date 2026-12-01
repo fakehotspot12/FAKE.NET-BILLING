@@ -15,10 +15,6 @@ function clampNumber(value, fallback, min, max) {
   return Math.max(min, Math.min(max, number));
 }
 
-function trimSlashes(value) {
-  return String(value || '').replace(/^\/+|\/+$/g, '');
-}
-
 function joinUrl(baseUrl, apiPath) {
   const base = cleanText(baseUrl).replace(/\/+$/g, '');
   const path = cleanText(apiPath).replace(/^\/+/g, '');

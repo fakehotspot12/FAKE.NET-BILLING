@@ -17,17 +17,23 @@ function hostView(state){
   const filters=own.filter(line=>line.startsWith('vlan-filter iphost ')),tag=filters.length===1&&filters[0].match(/^vlan-filter iphost \d+ pri ([0-7]) vlan (\d+)$/);
   const stat=own.map(line=>line.match(/^ip-host \d+ ip (\S+) mask (\S+)(?: gateway (\S+))?$/)).find(Boolean),dns=own.map(line=>line.match(/^ip-host \d+ primary-dns (\S+)(?: second-dns (\S+))?$/)).find(Boolean);
   const ppp=tr.pppoeConfig(state.management,id),mode=ppp?'pppoe':row.dhcp==='enable'?'dhcp':stat?'static':'disabled';
-  const mirrored=require('./olt-zte-view').mirroredHostSource(state,row),configured=own.some(line=>/^ip-host |^pppoe |^vlan-filter iphost /.test(line))||mirrored===null&&Boolean(row.ip&&row.ip!=='0.0.0.0')||Boolean(row.configuredIp&&row.configuredIp!=='0.0.0.0');
+  const declared=own.length>0,mirrored=require('./olt-zte-view').mirroredHostSource(state,row),configured=declared||mirrored===null&&Boolean(row.ip&&row.ip!=='0.0.0.0')||Boolean(row.configuredIp&&row.configuredIp!=='0.0.0.0');
   const acs=Boolean(tag&&state.management.some(line=>new RegExp('^tr069-mgmt \\d+ .* vlan '+tag[2]+' acs ').test(line)));
-  const unknown=own.some(line=>!/^ip-host \d+ (?:dhcp-enable (?:enable|disable) ping-response (?:enable|disable) traceroute-response (?:enable|disable)|ip \S+ mask \S+(?: gateway \S+)?|primary-dns \S+(?: second-dns \S+)?)$/.test(line)&&!/^vlan-filter(?:-mode)? iphost /.test(line)&&!/^pppoe /.test(line));
+  const unknown=own.some(line=>!/^ip-host \d+ (?:dhcp-enable (?:enable|disable)(?: ping-response (?:enable|disable))?(?: traceroute-response (?:enable|disable))?|ip \S+ mask \S+(?: gateway \S+)?|primary-dns \S+(?: second-dns \S+)?)$/.test(line)&&!/^vlan-filter-mode iphost \d+ tag-filter vlan-filter untag-filter discard$/.test(line)&&!/^vlan-filter iphost \d+ pri [0-7] vlan \d+$/.test(line)&&!/^pppoe /.test(line));
   const reserved=state.management.some(line=>new RegExp('^(?:ip-profile|wan-ip|ip-service-map) '+id+'(?: |$)').test(line)||!/^switchport-bind |^vlan-filter(?:-mode)? /.test(line)&&new RegExp('\\biphost '+id+'(?: |$)').test(line));
-  const managed=id<=tr.MANAGED_HOST_LIMIT,reason=state.writeVerified===false&&!state.manualWriteVerified?'Konfigurasi existing dapat dilihat; perubahan menunggu verifikasi native lengkap.':row.available===false?'Status IP Host belum lengkap; pembacaan tetap tersedia.':!managed?'Di luar batas dua IP Host billing; konfigurasi existing tetap.':acs?'Dipakai WAN TR069; kelola melalui tab ACS/TR069.':ppp?.unsupported?'Parameter PPPoE existing belum dikenali.':reserved?'IP Host masih dirujuk konfigurasi WAN atau profil lanjutan.':configured&&(!tag||filters.length!==1)?'Pemetaan VLAN IP Host belum tunggal.':unknown?'Parameter IP Host lanjutan belum didukung.':'';
-  return{id,managed,configured:configured||reserved,mode,...(ppp&&!ppp.unsupported?{pppUsername:ppp.username||'',pppPasswordConfigured:!!ppp.password,natEnabled:ppp.nat==='enable'}:{}),vlan:tag?Number(tag[2]):null,priority:tag?Number(tag[1]):0,ip:mirrored!==null?null:Object.hasOwn(row,'displayIp')?row.displayIp:row.ip,...(row.ipSource?{ipSource:row.ipSource,ipNote:row.ipNote||'',reportedIp:row.reportedIp,ipCheckedAt:row.ipCheckedAt||''}:{}),configuredIp:stat?.[1]||row.configuredIp,mask:mirrored!==null?'':row.mask||stat?.[2]||'',gateway:mirrored!==null?'':row.gateway||stat?.[3]||'',dns1:mirrored!==null?'':row.dns1||dns?.[1]||'',dns2:mirrored!==null?'':row.dns2||dns?.[2]||'',acs,editable:!reason,reason};
+  const reportedOnly=!declared&&!reserved&&mirrored===null&&row.dhcp==='disable'&&row.configuredIp==='0.0.0.0'&&Boolean(row.ip&&row.ip!=='0.0.0.0');
+  const managed=id<=tr.MANAGED_HOST_LIMIT,sourceReady=state.writeVerified!==false||state.manualWriteVerified===true;
+  const protectedVlan=filters.some(line=>/^vlan-filter iphost \d+ pri [0-7] vlan 100$/.test(line));
+  const protectedReason=!sourceReady?'Data OLT belum lengkap. Konfigurasi bisa dilihat, tetapi belum bisa diubah.':row.available===false?'Status IP Host belum lengkap; pembacaan tetap tersedia.':!managed?'IP Host di luar dua slot yang dikelola billing. Konfigurasinya tidak diubah.':protectedVlan?'IP Host VLAN 100 dilindungi; kelola melalui tab ACS/TR069.':ppp?.unsupported?'Format pengaturan PPPoE belum didukung.':ppp&&(!tag||filters.length!==1)?'VLAN PPPoE belum dapat dipastikan. Akun internet tidak diubah.':reserved?'IP Host masih digunakan WAN atau profil lanjutan.':unknown?'Parameter IP Host lanjutan belum didukung.':'';
+  const reportReason='IP dilaporkan ONU tanpa konfigurasi IP Host di OLT; tidak ada konfigurasi yang dapat dihapus.';
+  const reason=protectedReason||(reportedOnly?reportReason:configured&&(!tag||filters.length!==1)?'Pemetaan VLAN IP Host belum tunggal.':'');
+  const removable=declared&&!protectedReason,removeReason=protectedReason||(!declared?(reportedOnly?reportReason:'Tidak ada konfigurasi IP Host di OLT untuk dihapus.'):'');
+  return{id,managed,configured:configured||reserved,nativeConfigured:declared||reserved,reportedOnly,removable,removeReason,mode,...(ppp&&!ppp.unsupported?{pppUsername:ppp.username||'',pppPasswordConfigured:!!ppp.password,natEnabled:ppp.nat==='enable'}:{}),vlan:tag?Number(tag[2]):null,priority:tag?Number(tag[1]):0,ip:mirrored!==null?null:Object.hasOwn(row,'displayIp')?row.displayIp:row.ip,...(row.ipSource?{ipSource:row.ipSource,ipNote:row.ipNote||'',reportedIp:row.reportedIp,ipCheckedAt:row.ipCheckedAt||''}:{}),...(reportedOnly?{ipNote:reportReason}:{}),configuredIp:stat?.[1]||row.configuredIp,mask:mirrored!==null?'':row.mask||stat?.[2]||'',gateway:mirrored!==null?'':row.gateway||stat?.[3]||'',dns1:mirrored!==null?'':row.dns1||dns?.[1]||'',dns2:mirrored!==null?'':row.dns2||dns?.[2]||'',acs,editable:!reason,reason};
  });
 }
 function publicState(state,device,cat){
  const native=cat||{vlans:[...new Set(state.unit.services.map(row=>row.vlan))],tcont:[],traffic:[]};
- return{target:{address:state.unit.address,serialNumber:state.unit.serialNumber,type:state.unit.type},unit:state.unit,hosts:hostView(state),capacity:{...state.capabilities,managedIpHosts:Math.min(tr.MANAGED_HOST_LIMIT,state.capabilities.ipHosts)},policy:policy.get(device,state.unit.serialNumber),vlans:native.vlans,profiles:{upload:native.tcont.map(row=>({...row,...require('./olt-zte-bandwidth').nativeProfileStatus(row,'upload')})),download:native.traffic.map(row=>({...row,...require('./olt-zte-bandwidth').nativeProfileStatus(row,'download')}))},readOnly:state.writeVerified===false&&!state.manualWriteVerified,readIssues:state.readIssues||[],wanSources:state.wanSources||[],capabilities:{serviceChannel:(state.writeVerified!==false||state.manualWriteVerified===true)&&!!cat,ipHostModes:['dhcp','static','pppoe'],wanEdit:false,wanReason:'IP Host DHCP/Static/PPPoE dikelola pada tab IP Host. IP WAN dari ACS ditampilkan bersama sumber dan VLAN-nya.'},checkedAt:state.checkedAt||new Date().toISOString()};
+ return{target:{address:state.unit.address,serialNumber:state.unit.serialNumber,type:state.unit.type},unit:state.unit,hosts:hostView(state),capacity:{...state.capabilities,managedIpHosts:Math.min(tr.MANAGED_HOST_LIMIT,state.capabilities.ipHosts)},policy:policy.get(device,state.unit.serialNumber),vlans:native.vlans,profiles:{upload:native.tcont.map(row=>({...row,...require('./olt-zte-bandwidth').nativeProfileStatus(row,'upload')})),download:native.traffic.map(row=>({...row,...require('./olt-zte-bandwidth').nativeProfileStatus(row,'download')}))},readOnly:state.writeVerified===false&&!state.manualWriteVerified,readIssues:state.readIssues||[],wanSources:state.wanSources||[],capabilities:{serviceChannel:(state.writeVerified!==false||state.manualWriteVerified===true)&&!!cat,ipHostModes:['dhcp','static','pppoe'],wanEdit:true,wanReason:'IP Host OLT dan WAN modem dikelola terpisah. Hanya WAN VLAN 100 dilindungi; penghapusan WAN lain dapat memutus layanan pada koneksi tersebut.'},checkedAt:state.checkedAt||new Date().toISOString()};
 }
 
 function channels(state,cat,input){
@@ -53,7 +59,13 @@ function channels(state,cat,input){
  }
  const flowLines=row=>{const route=routes.get(row.id);return route?state.management.filter(line=>new RegExp('^flow (?:mode )?'+route.flowId+'(?: |$)|^gemport '+route.gem+' flow '+route.flowId+'$').test(line)):[];};
  const removedFlow=new Set(removed.flatMap(flowLines));
- for(const gem of oldGems)if(state.management.some(line=>new RegExp('^gemport '+gem.id+'(?: |$)').test(line)&&!removedFlow.has(line)))fail('GEM '+gem.id+' masih memakai aturan OMCI lanjutan.');
+ for(const gem of oldGems){
+  const references=state.management.filter(line=>new RegExp('^gemport '+gem.id+'(?: |$)').test(line));
+  const retained=next.gems.some(row=>row.id===gem.id&&row.tcont===gem.tcont);
+  const route=[...routes.values()].find(row=>row.gem===gem.id);
+  const preservesFlow=retained&&route&&references.length===1&&references[0]===`gemport ${gem.id} flow ${route.flowId}`;
+  if(!preservesFlow&&references.some(line=>!removedFlow.has(line)))fail('GEM '+gem.id+' masih memakai aturan OMCI lanjutan.');
+ }
  // No cascading deletion. A referenced resource must be removed or reassigned in
  // the same submitted topology, and native OMCI dependencies remain protected.
  const dependentVlans=new Set(removed.filter(row=>!next.services.some(other=>other.vlan===row.vlan&&other.gem===row.gem)).map(row=>row.vlan));
@@ -81,9 +93,10 @@ function channels(state,cat,input){
    if(mapping.some(item=>item.match[1]===serviceName&&!managementRemove.includes(item.line)))fail('Nama layanan OMCI sudah digunakan');managementAdd.push(`service ${serviceName} gemport ${row.gem} vlan ${row.vlan}`);
   }
  }
- const interfaceRemove=state.interfaceLines.filter(line=>removed.some(row=>line.startsWith('service-port '+row.id+' '))||oldGems.some(row=>line.startsWith('gemport '+row.id+' '))||oldTc.some(row=>line.startsWith('tcont '+row.id+' ')));
+ const retainedGem=row=>next.gems.some(gem=>gem.id===row.id&&gem.tcont===row.tcont);
+ const interfaceRemove=state.interfaceLines.filter(line=>removed.some(row=>line.startsWith('service-port '+row.id+' '))||oldGems.some(row=>line.startsWith('gemport '+row.id+' ')&&(!retainedGem(row)||line.startsWith('gemport '+row.id+' traffic-limit downstream ')))||oldTc.some(row=>line.startsWith('tcont '+row.id+' ')));
  // Recreate only changed resources and their native downstream declarations.
- const interfaceAdd=[...added('tcont').map(row=>`tcont ${row.id} profile ${row.profile}`),...added('gems').flatMap(row=>[`gemport ${row.id} tcont ${row.tcont}`,`gemport ${row.id} traffic-limit downstream ${row.downstream}`]),...added('services').map(row=>`service-port ${row.id} vport ${row.gem} user-vlan ${row.userVlan} vlan ${row.vlan}`)];
+ const interfaceAdd=[...added('tcont').map(row=>`tcont ${row.id} profile ${row.profile}`),...added('gems').flatMap(row=>[...(unit.gems.some(gem=>gem.id===row.id&&gem.tcont===row.tcont)?[]:[`gemport ${row.id} tcont ${row.tcont}`]),`gemport ${row.id} traffic-limit downstream ${row.downstream}`]),...added('services').map(row=>`service-port ${row.id} vport ${row.gem} user-vlan ${row.userVlan} vlan ${row.vlan}`)];
  const interfaceWrites=[...removed.map(row=>'no service-port '+row.id),...oldGems.map(row=>'no gemport '+row.id),...oldTc.map(row=>'no tcont '+row.id),...interfaceAdd];
  // Profile edits keep the T-CONT identity, but rebuilding a parent with retained
  // children is unnecessary and disruptive. Use the native in-place profile form.
@@ -94,8 +107,9 @@ function channels(state,cat,input){
  return{kind:'services',input:next,interfaceRemove,interfaceAdd,interfaceWrites,managementRemove,managementRemoveWrites,managementAdd,managementWrites:managementAdd,impacts};
 }
 function iphost(state,cat,input){
- const id=number(input.id,1,Math.min(state.capabilities.ipHosts,tr.MANAGED_HOST_LIMIT),'IP Host (maksimal dua)'),host=hostView(state).find(row=>row.id===id);if(!host)fail('Indeks IP Host belum dilaporkan perangkat');if(!host.editable)fail(host.reason);
+ const id=number(input.id,1,Math.min(state.capabilities.ipHosts,tr.MANAGED_HOST_LIMIT),'IP Host (maksimal dua)'),host=hostView(state).find(row=>row.id===id);if(!host)fail('Indeks IP Host belum dilaporkan perangkat');
  if(!['save','remove'].includes(input.operation))fail('Aksi IP Host tidak valid',400);
+ if(input.operation==='remove'?!host.removable:!host.editable)fail(input.operation==='remove'?host.removeReason:host.reason);
  const own=state.management.filter(line=>new RegExp('^(?:ip-host |pppoe |vlan-filter(?:-mode)? iphost )'+id+'(?: |$)').test(line)),oldPpp=tr.pppoeConfig(own,id),desired=[],managementWrites=[],bindingAdd=[];
  const token=(value,label)=>{if(typeof value!=='string'||!/^[A-Za-z0-9_.@%+=:,/!#$*?-]{1,25}$/.test(value)||value.includes('?'))fail(label+' harus 1–25 karakter tanpa spasi atau pemisah perintah',400);return value;};
  let nextPpp,pppWrite;
@@ -193,7 +207,7 @@ async function read(data,device,actor,input,options={}){
  const view=require('./olt-zte-view'),state=await view.read(data,device,actor,input,options);let cat=catalogue.saved(device)?.catalogue;
  if(!cat&&(state.writeVerified||state.manualWriteVerified)&&input.section!=='hosts'&&input.section!=='wan')try{cat=(await catalogue.read(data,device,actor,options)).catalogue;}catch{state.readIssues.push('Daftar profil belum terbaca; IP Host dan layanan existing tetap ditampilkan.');}
  if(state.manualWriteVerified&&!state.writeVerified){state.readIssues=state.readIssues.filter(message=>!/^OLT melaporkan Config state /.test(message));state.readIssues.push('Status OMCI gagal; edit dan hapus manual tersedia.');}
- const sources=await view.wanSources(data.settings||{},state.unit.serialNumber,input.force===true);state.hosts=view.correlate(state,sources);state.wanSources=sources;return publicState(state,device,cat);
+ const sources=await view.wanSources(data.settings||{},state.unit.serialNumber,input.force===true);state.wanSources=view.correlateWanSources(state,sources);state.hosts=view.correlate(state,state.wanSources);return publicState(state,device,cat);
 }
 
 async function prepare(data,device,actor,input,options={}){

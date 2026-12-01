@@ -2,6 +2,19 @@
 const test=require('node:test'),assert=require('node:assert/strict');
 const ticketing=require('../src/olt-ticketing'),auth=require('../src/auth'),{createDefaultStore}=require('../src/store');
 function fixture(){const data=createDefaultStore();data.users=['admin','technician','secretary','finance'].map((role,index)=>({id:role,username:role,name:'Unit '+role,role,active:true,phone:'08120000000'+index}));data.oltDevices=[{id:'olt-a',name:'OLT A',enabled:true,nasId:'nas-a'}];data.settings.waGateway.enabled=true;data.settings.oltTicketing={enabled:true,whatsappEnabled:true,recipientIds:['technician','secretary']};data.oltTickets=[{id:'t1',number:'OLT-UNIT',oltId:'olt-a',scope:'onu',serialNumber:'HWTCAABB0001',status:'new',assignedTo:'',createdAt:'2026-11-13T01:00:00Z',updatedAt:'2026-11-13T01:00:00Z'}];return data;}
+test('delivery recipients match settings permissions without building NAS display labels',t=>{
+ const data=fixture();data.users.push(...['owner','collector','noc','reseller'].map(role=>({id:role,role,name:role,active:true,phone:'081234567890',lockedNasIds:['nas-a','nas-b']})),{id:'disabled',role:'admin',active:false});
+ data.radiusNas=[{id:'nas-a',name:'Area A'},{id:'nas-b',name:'Area B'}];
+ const options=ticketing.recipientOptions(data),before=structuredClone(data);
+ t.mock.method(require('../src/network-identity'),'directory',()=>{throw Error('Delivery must not build NAS labels');});
+ for(const scope of[undefined,'technical','billing']){
+  const expected=options.filter(row=>row.canReceive&&(!scope||row.scopes.includes(scope))).map(row=>row.id);
+  assert.deepEqual(ticketing.notificationUsers(data,scope).map(row=>row.id),expected);
+ }
+ data.users.find(row=>row.id==='technician').active=false;
+ assert(!ticketing.notificationUsers(data,'technical').some(row=>row.id==='technician'));
+ data.users.find(row=>row.id==='technician').active=true;assert.deepEqual(data,before);
+});
 test('one opt-in switch controls automatic tickets and staff WA without enabling legacy WA-only installations',()=>{
  const data=fixture(),payload={enabled:false,recipientIds:[]};assert.equal(ticketing.settingsFor(createDefaultStore()).enabled,false);
  for(const value of['true',1,null])assert.throws(()=>ticketing.validateSettings(data,{...payload,automaticTicketsEnabled:value}),/tiket otomatis/);

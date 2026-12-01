@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const PROTECTED_WAN_VLANS = new Set([100, 1111]);
+const PROTECTED_WAN_VLANS = new Set([100]);
 const LAN_KEYS = Array.from({ length: 4 }, (_, index) => `LAN${index + 1}`);
 const SSID_KEYS = Array.from({ length: 8 }, (_, index) => `SSID${index + 1}`);
 const BINDING_KEYS = [...LAN_KEYS, ...SSID_KEYS];
@@ -223,7 +223,7 @@ function wanBindings(connection = {}, vendor = {}, basePath = '') {
 }
 
 function protectedWan(vlan, serviceList = '', name = '') {
-  return PROTECTED_WAN_VLANS.has(Number(vlan)) || /tr-?069|management|acs/i.test(`${serviceList} ${name}`);
+  return PROTECTED_WAN_VLANS.has(Number(vlan));
 }
 
 function connectionStatus(connection = {}) {
@@ -394,8 +394,13 @@ function summarizeWanConnections(device = {}, preferredUsername = '') {
     // A display fallback may depend on which account the UI selected. The
     // deletion identity must always reflect this connection's native VLAN.
     const revisionVlan = wanVlan(object, parent, vendor);
-    row.deletable = !row.protected && object?._writable === true;
-    row.deleteReason = row.protected ? 'WAN TR069/ACS dilindungi'
+    const identityKnown = Boolean(row.name || row.username || row.serviceList || row.connectionType);
+    row.editable = row.editable && identityKnown && revisionVlan !== null;
+    row.bindingEditable = row.bindingEditable && identityKnown && revisionVlan !== null;
+    row.deletable = !row.protected && revisionVlan !== null && identityKnown && object?._writable === true;
+    row.deleteReason = row.protected ? 'WAN VLAN 100 dilindungi'
+      : revisionVlan === null ? 'VLAN native WAN belum terbaca; periksa ulang modem'
+      : !identityKnown ? 'Identitas WAN belum lengkap; VLAN turunan belum cukup untuk menghapus koneksi'
       : object?._writable === false ? 'Modem tidak mengizinkan penghapusan WAN ini'
         : object?._writable !== true ? 'Izin hapus WAN belum terbaca dari modem' : '';
     row.deleteRevision = crypto.createHash('sha256').update(JSON.stringify([
@@ -441,6 +446,11 @@ function prepareWanDeletion(device = {}, payload = {}) {
     'X_HW_SERVICELIST', 'X_HW_ServiceList', 'X_ZTE-COM_ServiceList', 'X_FH_ServiceList',
     'X_CT-COM_ServiceList', 'X_CMCC_ServiceList', 'X_GC_ServiceList', 'ServiceList'];
   const readParameters = keys.filter(key => Object.hasOwn(object?.[key] || {}, '_value')).map(key => targetWan + '.' + key);
+  const parentPath = targetWan.split('.').slice(0, -2).join('.');
+  const parent = parentPath.split('.').reduce((node, key) => node?.[key], device);
+  for (const branch of ['X_CT-COM_WANEponLinkConfig', 'X_CT-COM_WANGponLinkConfig']) {
+    if (Object.hasOwn(parent?.[branch]?.VLANIDMark || {}, '_value')) readParameters.push(parentPath + '.' + branch + '.VLANIDMark');
+  }
   if (!readParameters.length) throw new Error('Identitas WAN belum lengkap untuk penghapusan');
   return { targetWan, target, readParameters, protectedWans: summary.rows.filter(row => row.protected).map(row => row.id) };
 }
@@ -690,6 +700,7 @@ function prepareWanProvision(device = {}, payload = {}) {
   const existing = targetWan === 'new' ? null : summary.rows.find((row) => row.id === targetWan);
   if (targetWan !== 'new' && !existing) throw new Error('Target WAN tidak ditemukan');
   if (existing?.protected) throw new Error('WAN provisioning GenieACS tidak boleh diubah');
+  if (existing && !existing.editable) throw new Error('Identitas atau mode WAN belum lengkap untuk diedit; periksa ulang modem');
   if (existing && existing.mode !== mode) throw new Error('Mode target WAN tidak sesuai');
   const isNew = !existing;
   if (isNew && mode === 'pppoe' && !password) throw new Error('Password PPPoE wajib diisi untuk WAN baru');

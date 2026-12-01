@@ -6,6 +6,15 @@ function fixture(){
  return{settings:{waGateway:{enabled:true,minDelaySeconds:45},oltTicketing:{whatsappEnabled:false,recipientIds:[],customerOutageEnabled:true,customerOutageEnabledAt:new Date(NOW-1000).toISOString()}},users:[],customers,radiusUsers:[],radiusNas:[{id:'a'}],monitoringTargets:[],fiberPoints:[{id:'odp',name:'Area Unit'}],oltDevices:[{id:'olt',enabled:true,nasId:'a',links:Object.fromEntries(customers.map((row,i)=>[sn(i),{customerId:row.id,fiberPointId:'odp'}]))}],oltTickets:[ticket],waMessages:[]};
 }
 const enqueue=(data,payload)=>{const row={...payload,id:'msg'+data.waMessages.length,status:'queued',queueRevision:0,createdAt:new Date().toISOString()};data.waMessages.push(row);return row;};
+test('one customer message computes its delivery schedule once and preserves safe pacing',t=>{
+ const crypto=require('node:crypto'),original=crypto.createHash;let hashes=0;
+ t.mock.method(crypto,'createHash',function(algorithm,...args){if(algorithm==='sha1')hashes++;return original.call(this,algorithm,...args);});
+ const data=fixture(),ticket=data.oltTickets[0],schedules=[];
+ const result=customerWa.enqueue(data,ticket,'detected',(store,payload)=>{schedules.push(payload.scheduledAt);return enqueue(store,payload);},{recentFaults:new Map(),pendingFaults:new Set()});
+ assert.equal(result.queued,4);assert.equal(hashes,result.queued);
+ assert.deepEqual(data.waMessages.map(row=>row.scheduledAt),schedules);
+ assert(data.waMessages.every(row=>row.throttleDelaySeconds>=45&&row.priority===4));
+});
 test('customer notices default off, never backfill old incidents, and are independent from staff notifications',()=>{
  const data=fixture(),ticket=data.oltTickets[0];assert.equal(ticketing.settingsFor({settings:{}}).customerOutageEnabled,false);
  delete data.settings.oltTicketing.customerOutageEnabled;assert.equal(ticketing.enqueueNotifications(data,ticket,'detected','https://billing.example.test',enqueue).queued,0);

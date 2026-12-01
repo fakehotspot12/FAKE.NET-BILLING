@@ -1,6 +1,20 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const root=path.join(__dirname,'..'),source=fs.readFileSync(path.join(root,'public/olt.js'),'utf8');
+test('OLT formatters are reused and timezone changes never reuse another zones dates',()=>{
+ let dates=0,numbers=0;const sandbox={window:{},document:{},setTimeout,clearTimeout,URLSearchParams,Date,Intl:{DateTimeFormat:class{constructor(...args){dates++;return new Intl.DateTimeFormat(...args);}},NumberFormat:class{constructor(...args){numbers++;return new Intl.NumberFormat(...args);}}}};
+ vm.runInNewContext(source.replace('window.FakenetOltUI={render};','window.FakenetOltUI={time,count,resourceSummary,zone:value=>{context={timeZone:value,escapeHtml:value=>String(value??"")};}};'),sandbox);
+ const ui=sandbox.window.FakenetOltUI,stamp='2026-12-01T01:00:00Z';ui.zone('Asia/Makassar');
+ for(let i=0;i<100;i++){assert.equal(ui.count(12000),'12.000');ui.time(stamp);ui.resourceSummary({id:'o1',resources:{cpuPercent:25,ramPercent:40}});}
+ assert.equal(dates,1);assert.equal(numbers,3);const first=ui.time(stamp);ui.zone('Asia/Jakarta');assert.notEqual(ui.time(stamp),first);assert.equal(dates,2);ui.zone('Asia/Makassar');assert.equal(ui.time(stamp),first);assert.equal(dates,2);ui.time(stamp,true);assert.equal(dates,3);
+});
+test('OLT labels distinguish management setup from a real TR069 or WAN deletion result',()=>{
+ const acs=fs.readFileSync(path.join(root,'public/olt-acs.js'),'utf8'),wan=fs.readFileSync(path.join(root,'public/olt-onu-settings.js'),'utf8');
+ assert(acs.includes("operation==='management'?'Memeriksa VLAN 100 dan IP Host..."));
+ assert(acs.includes('Aktifkan TR069'));assert(acs.includes('URL TR069 dan layanan internet tidak diubah.'));
+ assert(wan.includes('Hasil penghapusan belum dapat dipastikan.'));
+ assert(!source.includes('const profileButton='));assert(source.includes('Tiket LOS otomatis + WhatsApp petugas'));
+});
 function fixture(api=async()=>{throw Error('Connection unavailable');}){
  const notice={textContent:'',hidden:true},button={dataset:{oltAction:'reload'},disabled:false,isConnected:true},elements={oltRoot:{},oltNotice:notice},context={mode:'olt',isCurrent:()=>true,api,can:()=>true,escapeHtml:value=>String(value??''),user:{id:'admin',role:'admin'},app:{}},sandbox={window:{},document:{getElementById:id=>elements[id]},setTimeout,clearTimeout,URLSearchParams,Intl,Date};
  vm.runInNewContext(source.replace('window.FakenetOltUI={render};','window.FakenetOltUI={render,onClick,glyph,button,setup:ctx=>{context=ctx;payload={devices:[{id:"o1"}],tickets:[{id:"t1",status:"new"}]};latestDetails={onus:[{id:"t1",oltId:"o1",serialNumber:"HWTCAABBCCDD"}]};},switchContext:ctx=>{context=ctx;}};'),sandbox);

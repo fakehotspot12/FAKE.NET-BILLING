@@ -105,5 +105,19 @@ async function wanSources(settings,serialNumber,force=false){
  const key=require('node:crypto').createHash('sha256').update(JSON.stringify(genie.normalizeSettings(settings))).digest('hex')+':'+serialNumber,old=acsCache.get(key);if(!force&&old&&Date.now()-old.at<15000)return structuredClone(old.rows);if(acsPending.has(key))try{return structuredClone(await acsPending.get(key));}catch{return[];}
  const task=(async()=>{const rows=await genie.onuWanAddresses(settings,serialNumber);acsCache.set(key,{rows,at:Date.now()});bounded(acsCache);return rows;})();acsPending.set(key,task);try{return structuredClone(await task);}catch{return[];}finally{acsPending.delete(key);}
 }
+function correlateWanSources(state,rows=[],now=Date.now()){
+ if(state.stale||state.writeVerified===false&&state.manualWriteVerified!==true)return rows;
+ return rows.map(source=>{
+  const at=Date.parse(source.checkedAt||'');
+  if(source.mode==='pppoe'||source.serialNumber!==state.unit.serialNumber||!source.deviceId||!validIp(source.ip)||!Number.isFinite(at)||now-at< -30000||now-at>300000)return source;
+  const matches=(state.hosts||[]).flatMap(host=>{
+   if((host.reportedIp??host.ip)!==source.ip||host.dhcp!=='enable'&&!validIp(host.configuredIp))return[];
+   const tags=(state.management||[]).map(line=>line.match(new RegExp('^vlan-filter iphost '+host.id+' pri [0-7] vlan (\\d+)$'))).filter(Boolean);
+   if(tags.length!==1)return[];const vlan=Number(tags[0][1]);return(state.unit.services||[]).some(row=>row.vlan===vlan&&row.userVlan===vlan)?[{vlan}]:[];
+  });
+  if(matches.length!==1||matches[0].vlan!==100)return source;
+  return{...source,reportedVlan:source.vlan,vlan:100,vlanSource:'olt-iphost',protected:true,deletable:false,editable:false,deleteReason:'WAN VLAN 100 dilindungi; IP sesuai dengan IP Host OLT.'};
+ });
+}
 function invalidate(device){const signature=pnp.signature(device),prefix=signature+':';epochs.set(signature,(epochs.get(signature)||0)+1);bounded(epochs,256);for(const map of[cache,types])for(const key of map.keys())if(key.startsWith(prefix))map.delete(key);}
-module.exports={invalidate,read,parse,serviceRows,hostRows,identity,correlate,wanSources,mirroredHostSource};
+module.exports={invalidate,read,parse,serviceRows,hostRows,identity,correlate,correlateWanSources,wanSources,mirroredHostSource};

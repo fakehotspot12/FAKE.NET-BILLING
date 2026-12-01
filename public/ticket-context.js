@@ -1,7 +1,7 @@
 (() => {
   'use strict';
   const esc=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
-  const states={online:'Online',los:'Masih LOS','power-off':'Tidak mendapat daya',unknown:'Belum terverifikasi'};
+  const states={online:'Online',los:'Masih LOS','power-off':'Tidak mendapat daya',unknown:'Status belum tersedia'};
   const number=value=>new Intl.NumberFormat('id-ID').format(Number.isFinite(Number(value))?Math.max(0,Number(value)):0);
   function kind(ticket={}){
     if(['none','device','affected'].includes(ticket.contextKind))return ticket.contextKind;
@@ -23,8 +23,8 @@
   }
   function affected(data){
     const list=data.affected||{},recovery=data.recovery,rows=list.rows||[];
-    const progress=recovery?.available?`<p class="ticket-context-recovery ${recovery.ready?'ready':''}">${recovery.ready?'Target pemulihan area tercapai':`Pemulihan area ${number(recovery.online)}/${number(recovery.eligible)} online · target ${number(recovery.threshold)}% per ODP`}</p>`:'';
-    return`${progress}${!list.available?'<p class="ticket-context-muted">Status terbaru belum tersedia.</p>':''}<ul class="ticket-context-customers">${rows.map(row=>`<li><div><strong>${esc(row.name)}</strong>${row.memberId?`<small>ID ${esc(row.memberId)}</small>`:''}</div><span class="ticket-context-state ${Object.hasOwn(states,row.state)?row.state:'unknown'}">${esc(states[row.state]||states.unknown)}</span></li>`).join('')||'<li class="ticket-context-muted">Belum ada pelanggan terpetakan yang sesuai.</li>'}</ul>${list.unmappedConnections?`<p class="ticket-context-muted">${number(list.unmappedConnections)} koneksi terdampak belum terpetakan ke pelanggan.</p>`:''}${list.truncated?'<p class="ticket-context-muted">Daftar terdampak melebihi batas pembacaan.</p>':''}<div class="ticket-context-pages"><small>${number(list.total)} pelanggan · ${number(list.page||1)}/${number(list.pages||1)}</small><div><button type="button" data-context-page="${Number(list.page||1)-1}" title="Halaman sebelumnya" aria-label="Halaman sebelumnya" ${list.page<=1?'disabled':''}><img src="/olt-back.svg" alt=""></button><button type="button" data-context-page="${Number(list.page||1)+1}" title="Halaman berikutnya" aria-label="Halaman berikutnya" ${list.page>=list.pages?'disabled':''}><img class="next" src="/olt-back.svg" alt=""></button></div></div>`;
+    const progress=recovery?.available?`<p class="ticket-context-recovery ${recovery.ready?'ready':''}">${recovery.ready?'Target pemulihan tercapai':`Pemulihan area ${number(recovery.online)}/${number(recovery.eligible)} online · target ${number(recovery.threshold)}% per ODP`}</p>`:'';
+    return`${progress}${!list.available?'<p class="ticket-context-muted">Status terbaru belum tersedia.</p>':''}<ul class="ticket-context-customers">${rows.map(row=>`<li><div><strong>${esc(row.name)}</strong>${row.memberId?`<small>ID ${esc(row.memberId)}</small>`:''}</div><span class="ticket-context-state ${Object.hasOwn(states,row.state)?row.state:'unknown'}">${esc(states[row.state]||states.unknown)}</span></li>`).join('')||'<li class="ticket-context-muted">Pelanggan tidak ditemukan.</li>'}</ul>${list.unmappedConnections?`<p class="ticket-context-muted">${number(list.unmappedConnections)} koneksi terdampak belum terpetakan ke pelanggan.</p>`:''}${list.truncated?'<p class="ticket-context-muted">Daftar pelanggan ditampilkan sebagian.</p>':''}<div class="ticket-context-pages"><small>${number(list.total)} pelanggan · ${number(list.page||1)}/${number(list.pages||1)}</small><div><button type="button" data-context-page="${Number(list.page||1)-1}" title="Halaman sebelumnya" aria-label="Halaman sebelumnya" ${list.page<=1?'disabled':''}><img src="/olt-back.svg" alt=""></button><button type="button" data-context-page="${Number(list.page||1)+1}" title="Halaman berikutnya" aria-label="Halaman berikutnya" ${list.page>=list.pages?'disabled':''}><img class="next" src="/olt-back.svg" alt=""></button></div></div>`;
   }
   function mount(node,ticket,{api,date=value=>String(value||'-')}={}){
     const mode=kind(ticket);if(mode==='none'){node.remove();return;}
@@ -37,7 +37,7 @@
       const query=mode==='affected'?'?'+new URLSearchParams({page:String(page),limit:'10',search:input.value.trim()}):'';
       try{const result=await api('/api/tickets/'+encodeURIComponent(ticket.id)+'/network'+query);if(token!==sequence||!node.isConnected)return;
         const data=result.context;if(data?.kind==='none'){node.remove();return;}
-        if(data?.kind!==mode||mode==='affected'&&!Array.isArray(data.affected?.rows))throw new Error('Ringkasan tiket belum sesuai. Silakan muat ulang.');
+        if(data?.kind!==mode||mode==='affected'&&!Array.isArray(data.affected?.rows))throw new Error('Detail tiket belum dapat ditampilkan. Muat ulang halaman.');
         results.innerHTML=mode==='affected'?affected(data):device(data,date);error.textContent='';
         if(mode==='affected'){page=data.affected.page;node.querySelector('[data-context-count]').textContent=number(data.affected.mappedTotal);}
       }catch(failure){if(token!==sequence||!node.isConnected)return;error.innerHTML=`<span>${esc(failure.message||'Ringkasan tiket belum dapat dibaca.')}</span><button type="button" data-context-retry title="Coba kembali" aria-label="Coba kembali"><img src="/olt-refresh.svg" alt=""></button>`;if(results.textContent.startsWith('Memuat '))results.textContent='Ringkasan belum tersedia.';}

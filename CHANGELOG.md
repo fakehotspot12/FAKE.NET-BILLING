@@ -2,6 +2,25 @@
 
 Semua perubahan penting FAKE.NET Billing dicatat di file ini.
 
+## [4.8.2] - 2026-12-01
+
+### Improved
+
+- Menyederhanakan istilah, petunjuk dan hasil operasi OLT/tiket. Pengaturan VLAN manajemen, IP Host dan pengiriman URL TR-069 ditampilkan terpisah; status tersimpan di OLT tidak dianggap sebagai bukti modem sudah menerima konfigurasi.
+- Mengurangi pekerjaan berulang saat memilih penerima notifikasi, menentukan jadwal pesan dan mencari data pelanggan. Pemformatan angka/tanggal pada daftar OLT menggunakan ulang formatter dengan cache terbatas, tanpa menambah polling atau permintaan jaringan.
+- Form profil registrasi dirender sekali setelah penyimpanan. Saat penyimpanan gagal, isian tetap tersedia dan pengaman tombol tidak berubah; pesan keberhasilan lama dibersihkan sebelum percobaan berikutnya.
+
+### Fixed
+
+- Memperbaiki pemilihan WAN existing untuk edit/hapus dengan pemeriksaan identitas, VLAN asli dan revisi. VLAN 100 tetap dilindungi; identitas atau VLAN yang belum jelas tetap mengunci aksi, dan penghapusan hanya menyasar objek WAN yang dipilih.
+- Merapikan daftar IP Host berdasarkan konfigurasi asli agar laporan IP dari slot kosong tidak tampil sebagai konfigurasi ganda. Pencocokan data ACS memerlukan SN, VLAN dan data terbaru yang sesuai.
+- Memakai jalur GEM/layanan legacy yang sudah terverifikasi untuk pengiriman URL ACS tanpa menimpa konfigurasi existing. IP Host dan URL TR-069 tetap dapat diatur secara terpisah.
+
+### Maintenance
+
+- Menghapus helper yang tidak lagi digunakan dan melengkapi pengujian regresi OLT, WAN dan notifikasi tiket. Tidak ada dependensi atau migrasi database baru.
+- Paket instalasi/pembaruan tetap menyertakan seluruh modul dan Virtual Parameters. Data pelanggan, invoice, konfigurasi operasional, definisi ACS kustom, hak akses serta pengaman target perangkat tidak diganti oleh rilis ini.
+
 ## [4.8.1] - 2026-11-30
 
 ### Fixed

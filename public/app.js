@@ -18167,7 +18167,8 @@ async function openGenieWanModal(row = {}) {
   const sortedWanRows = [...wanRows].sort((left, right) => Number(right.protected === true) - Number(left.protected === true));
   const editableRows = wanRows.filter((item) => item.editable || item.bindingEditable);
   const primary = payload.primary || editableRows.find((item) => item.mode === 'pppoe') || null;
-  const initialWan = editableRows.find((item) => item.id === payload.defaultTargetId)
+  const initialWan = editableRows.find((item) => item.id === row.targetWan)
+    || editableRows.find((item) => item.id === payload.defaultTargetId)
     || primary
     || editableRows[0]
     || null;
@@ -18226,7 +18227,7 @@ async function openGenieWanModal(row = {}) {
     <div class="notice genie-operation-status field full" id="genieWanOperationStatus" aria-live="polite" hidden></div>
     <div class="field full form-subhead">
       <strong id="genieWanFormTitle">${initialWan ? `Edit WAN ${escapeHtml(initialWan.label)}` : 'Tambah WAN baru'}</strong>
-      <span class="muted">WAN provisioning GenieACS tetap dikunci.</span>
+      <span class="muted">VLAN 100 dilindungi. Perubahan WAN lain dapat memutus layanan pada koneksi tersebut.</span>
     </div>
     <label class="field full">
       <span>Target WAN</span>
@@ -18340,7 +18341,7 @@ async function openGenieWanModal(row = {}) {
           ? 'Binding dan inform modem sudah terverifikasi melalui GenieACS.'
           : (verification.message || 'Hasil WAN belum terverifikasi. Periksa ulang konfigurasi sebelum mengirim lagi.')
       );
-      renderGenieAcs({ refresh: true });
+      if (state.view === 'genieAcs') void renderGenieAcs({ refresh: true });
     } catch (error) {
       setGenieModalStatus(statusElement, 'error', 'Konfigurasi WAN gagal', error.message || 'Task GenieACS tidak dapat dikirim.');
     } finally {
@@ -18375,7 +18376,7 @@ async function openGenieWanModal(row = {}) {
       if (result.verification?.verified) {
         setToast('WAN berhasil dihapus');
         await openGenieWanModal(row);
-        void renderGenieAcs({refresh: true});
+        if (state.view === 'genieAcs') void renderGenieAcs({refresh: true});
       } else {
         setGenieModalStatus(status, 'pending', 'Penghapusan sudah diproses', 'Periksa ulang daftar WAN untuk memastikan hasilnya.');
       }
@@ -26862,7 +26863,7 @@ async function renderMonitoringOlt(mode = 'olt') {
   const currentView=mode==='tickets'?'monitoringTickets':'monitoringOlt';
   if (!window.FakenetOltUI || !window.FakenetTicketContext || !window.FakenetOltRegistration || !window.FakenetOltCatalogue || !window.FakenetOltBridge || !window.FakenetOltBandwidth || !window.FakenetOltSettings || !window.FakenetOltOnuSettings) {
     if (!oltUiLoadPromise) oltUiLoadPromise = (async () => {
-      const version = 'wifi-omci-481-20261130';
+      const version = 'olt-ticket-cleanup-20261201';
       for (const path of ['/olt.css', '/ticket-context.css']) {
         const href = path + '?ui=' + version;
         if (document.querySelector(`link[href="${href}"]`)) continue;
@@ -26882,7 +26883,7 @@ async function renderMonitoringOlt(mode = 'olt') {
   }
   if (state.view !== currentView) return;
   return window.FakenetOltUI.render({ app, api, can, openModal, setToast, escapeHtml, copyTextToClipboard, user:state.auth,
-    mode,timeZone:appTimeZone(),navigate:view=>setView(view),isCurrent: () => state.view === currentView && Boolean(state.auth) });
+    mode,openWan:openGenieWanModal,timeZone:appTimeZone(),navigate:view=>setView(view),isCurrent: () => state.view === currentView && Boolean(state.auth) });
 }
 
 async function render(options = {}) {

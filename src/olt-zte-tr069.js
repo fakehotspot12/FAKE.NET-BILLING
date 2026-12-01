@@ -50,11 +50,19 @@ function serviceRoute(state,vlan){
 }
 function existingTr069(state,config,options={}){
  const rows=state.management.filter(line=>/^tr069-mgmt\b/.test(line)),match=rows.length===1&&rows[0].match(/^tr069-mgmt (\d+) state (unlock|lock) tag pri ([0-7]) vlan (\d+) acs (\S+)$/);
- if(!rows.length){
+ const urlOnly=rows.length===1&&rows[0].match(/^tr069-mgmt (\d+) acs (\S+)$/);
+ if(!rows.length||urlOnly){
   let service;try{service=serviceRoute(state,100);}catch{fail('Jalur TR069 existing belum terbaca. Periksa layanan VLAN100 atau layanan gabungan dahulu.');}
   if(state.capabilities.veips<1)fail('VEIP untuk URL TR069 belum tersedia');
-  const veip=service.veipId||1,priority=service.priority||0,after=`tr069-mgmt ${veip} state unlock tag pri ${priority} vlan 100 acs ${config.acsUrl}`;
-  return{vlan:100,veipId:veip,gemId:service.gem,servicePortId:service.id,before:null,after,writes:[after]};
+  const veip=urlOnly?Number(urlOnly[1]):service.veipId||1,priority=service.priority||0;
+  if(veip<1||veip>state.capabilities.veips||service.veipId&&veip!==service.veipId)fail('Indeks TR069 tidak cocok dengan VEIP flow existing');
+  if(urlOnly&&setting({enabled:true,acsUrl:urlOnly[2]}).acsUrl!==config.acsUrl&&options.allowAcsReplace!==true)fail('ACS existing berbeda; URL tidak dialihkan otomatis.');
+  if(urlOnly&&!managementEnabled(config)){
+   const filters=state.management.filter(line=>/^vlan-filter iphost \d+ pri [0-7] vlan 100$/.test(line)),hostId=filters.length===1?Number(filters[0].split(' ')[2]):0,host=state.hosts.find(row=>row.id===hostId);
+   if(!hostId||host?.dhcp!=='enable'||!state.management.includes(`switchport-bind ${service.switchName||'switch_0/1'} iphost ${hostId}`)||state.management.some(line=>new RegExp('^(?:pppoe|ip-profile|wan-ip|ip-service-map) '+hostId+'(?: |$)').test(line)))fail('Lengkapi IP Host VLAN100 dahulu sebelum mengaktifkan TR069 yang baru berisi URL.');
+  }
+  const after=`tr069-mgmt ${veip} state unlock tag pri ${priority} vlan 100 acs ${config.acsUrl}`;
+  return{vlan:100,veipId:veip,gemId:service.gem,servicePortId:service.id,before:urlOnly?rows[0]:null,after,writes:[after]};
  }
  if(!match||Number(match[1])<1||Number(match[1])>state.capabilities.veips||Number(match[4])<1||Number(match[4])>4094)fail('Jalur TR069 existing belum tunggal atau belum terbaca. VLAN dan IP Host tidak dibuat otomatis.');
  const service=serviceRoute(state,Number(match[4]));
@@ -117,8 +125,10 @@ function plan(state,input,options={}){
  const config=setting(input);if(!active(config))fail('VLAN100 atau TR069 belum diaktifkan pada preset PON');
  if(!managementEnabled(config)){const existing=existingTr069(state,config,options);return{config,...existing,reusesVlan:true,reusesService:true,existingOnly:true};}
  const services=state.unit.services.filter(row=>row.vlan===100||row.userVlan===100);if(services.length!==1||services[0].vlan!==100||services[0].userVlan!==100)fail('Jalur VLAN100 ONU belum tunggal; periksa pemetaan existing');
- const service=services[0],mapped=state.management.filter(line=>/^service\b/.test(line)).map(line=>line.match(/^service (\S+) gemport (\d+) vlan (\d+)$/));
- if(mapped.some(row=>!row)||mapped.filter(row=>Number(row[3])===100).length!==1||!mapped.some(row=>Number(row[2])===service.gem&&Number(row[3])===100)||mapped.some(row=>Number(row[2])===service.gem&&Number(row[3])!==100))fail('GEM manajemen VLAN100 ambigu; jalur existing tidak ditimpa');
+ let service;try{service=serviceRoute(state,100);}catch{fail('GEM manajemen VLAN100 ambigu; jalur existing tidak ditimpa');}
+ if(state.unit.services.some(row=>row.id!==service.id&&row.gem===service.gem))fail('GEM manajemen VLAN100 ambigu; jalur existing tidak ditimpa');
+ const mapped=state.management.filter(line=>/^service\b/.test(line)).map(line=>line.match(/^service (\S+) gemport (\d+) vlan (\d+)$/));
+ if(service.format==='service'&&(mapped.some(row=>!row)||mapped.filter(row=>Number(row[3])===100).length!==1||mapped.some(row=>Number(row[2])===service.gem&&Number(row[3])!==100)))fail('GEM manajemen VLAN100 ambigu; jalur existing tidak ditimpa');
  const filters=state.management.filter(line=>/^vlan-filter iphost\b/.test(line));let hostId=1;
  if(filters.length){
   const matching=filters.map(line=>line.match(/^vlan-filter iphost (\d+) pri (\d+) vlan (\d+)$/));if(matching.some(row=>!row))fail('VLAN IP Host existing ambigu');
@@ -135,22 +145,24 @@ function plan(state,input,options={}){
  const bindings=state.management.filter(line=>/^switchport-bind\b/.test(line)),ipBindings=bindings.filter(line=>new RegExp(' iphost '+hostId+'$').test(line));
  if(ipBindings.length>1||ipBindings.some(line=>!/^switchport-bind switch_\d+\/\d+ iphost \d+$/.test(line)))fail('Binding IP Host existing ambigu');
  let binding=ipBindings[0];
+ if(binding&&service.switchName&&binding.split(' ')[1]!==service.switchName)fail('Binding IP Host tidak cocok dengan switch flow VLAN100');
  if(!binding){
+  const provenFlow=service.format==='flow'&&service.switchName&&bindings.every(line=>/^switchport-bind switch_\d+\/\d+ (?:iphost|veip) [1-9]\d*$/.test(line));
   const additional=options.allowAdditionalHost===true&&hostId!==1&&bindings.length>0&&bindings.every(line=>/^switchport-bind switch_0\/1 (?:iphost|veip) [1-9]\d*$/.test(line))&&state.hosts.find(row=>row.id===hostId)?.dhcp==='disable';
-  if((bindings.length||state.management.some(line=>/^flow\b/.test(line)))&&!additional)fail('Switch OMCI existing memerlukan pemeriksaan; tidak ditimpa');
-  binding=`switchport-bind switch_0/1 iphost ${hostId}`;
+  if((bindings.length||state.management.some(line=>/^flow\b/.test(line)))&&!additional&&!provenFlow)fail('Switch OMCI existing memerlukan pemeriksaan; tidak ditimpa');
+  binding=`switchport-bind ${provenFlow?service.switchName:'switch_0/1'} iphost ${hostId}`;
  }
  const own=state.management.filter(line=>new RegExp('^(?:ip-host|vlan-filter-mode iphost|vlan-filter iphost) '+hostId+'(?: |$)').test(line));
  if(own.some(line=>/^ip-host\b/.test(line)&&!/^ip-host \d+ dhcp-enable enable(?: ping-response (?:enable|disable))?(?: traceroute-response (?:enable|disable))?$/.test(line)))fail('IP Host existing bukan DHCP sederhana; tidak ditimpa');
  if(!filters.length&&(host.ip!=='0.0.0.0'||host.configuredIp!=='0.0.0.0'||host.dhcp==='enable'&&!own.some(line=>/^ip-host \d+ dhcp-enable enable/.test(line))))fail('IP Host sudah dipakai tanpa pemetaan VLAN yang pasti');
- const tr069=config.enabled?state.management.filter(line=>/^tr069-mgmt\b/.test(line)):[];let veipId=1;
- if(tr069.length){const parsed=tr069.map(line=>line.match(/^tr069-mgmt (\d+) state (unlock|lock) tag pri (\d+) vlan (\d+)(?: acs (\S+))?$/));if(parsed.some(row=>!row)||parsed.length!==1||Number(parsed[0][4])!==100)fail('WAN TR069 existing ambigu; tidak membuat WAN ganda');veipId=Number(parsed[0][1]);if(parsed[0][5]&&setting({enabled:true,acsUrl:parsed[0][5]}).acsUrl!==config.acsUrl&&options.allowAcsReplace!==true)fail('ACS existing berbeda; tidak dialihkan otomatis');}
+ const tr069=config.enabled?existingTr069(state,config,options):null,veipId=tr069?.veipId||service.veipId||1;
+ if(tr069&&tr069.vlan!==100)fail('WAN TR069 existing ambigu; tidak membuat WAN ganda');
  if(hostId<1||hostId>state.capabilities.ipHosts||veipId<1||veipId>state.capabilities.veips)fail('Indeks manajemen melebihi kemampuan fisik ONU');
- const expected=[binding,`ip-host ${hostId} dhcp-enable enable ping-response enable traceroute-response enable`,`vlan-filter-mode iphost ${hostId} tag-filter vlan-filter untag-filter discard`,`vlan-filter iphost ${hostId} pri 0 vlan 100`,...(config.enabled?[`tr069-mgmt ${veipId} state unlock tag pri 0 vlan 100 acs ${config.acsUrl}`]:[])];
+ const expected=[binding,`ip-host ${hostId} dhcp-enable enable ping-response enable traceroute-response enable`,`vlan-filter-mode iphost ${hostId} tag-filter vlan-filter untag-filter discard`,`vlan-filter iphost ${hostId} pri 0 vlan 100`,...(tr069?[tr069.after]:[])];
  // Existing declarations are reused verbatim; conflicting policies are held.
  const writes=expected.filter(line=>!state.management.includes(line));
  for(const line of own)if(!expected.includes(line))fail('Kebijakan IP Host existing berbeda; tidak ditimpa');
- return{config,hostId,veipId,gemId:service.gem,servicePortId:service.id,reusesVlan:true,reusesService:true,writes};
+ return{config,hostId,veipId,gemId:service.gem,servicePortId:service.id,reusesVlan:true,reusesService:true,writes,...(tr069?.before&&tr069.before!==tr069.after?{tr069Before:tr069.before}:{})};
 }
 function proof(state){return hash({serialNumber:state.unit.serialNumber,type:state.unit.type,management:state.management,interfaceLines:state.interfaceLines,capabilities:state.capabilities,hosts:state.hosts.map(({ip,...row})=>row)});}
 function writeCommands(spec){const reads=commands(spec.value);return[...reads,'configure terminal','pon-onu-mng gpon-onu_'+spec.value.address,...spec.tr069Plan.writes,'end',...reads.slice(2)];}
@@ -163,7 +175,8 @@ function verifyResult(result,spec){
  const actual=inspect(result,spec.value,true),expected=spec.tr069Plan;
  if(hash(actual.interfaceLines)!==hash(spec.tr069State.interfaceLines))fail('Jalur Internet/GEM existing berubah');
  const additions=actual.management.filter(line=>!spec.tr069State.management.includes(line)),removed=spec.tr069State.management.filter(line=>!actual.management.includes(line));
- if(removed.some(line=>!expected.existingOnly||line!==expected.before)||additions.some(line=>!expected.writes.includes(line))||expected.writes.some(line=>!actual.management.includes(line)))fail('Konfigurasi TR069 belum terbaca sesuai rencana');
+ const replaced=expected.existingOnly?expected.before:expected.tr069Before;
+ if(removed.some(line=>line!==replaced)||additions.some(line=>!expected.writes.includes(line))||expected.writes.some(line=>!actual.management.includes(line)))fail('Konfigurasi TR069 belum terbaca sesuai rencana');
  if(expected.existingOnly){if(hash(actual.hosts)!==hash(spec.tr069State.hosts))fail('IP Host existing berubah saat pengaturan TR069');return{configured:true,enabled:true,vlan:expected.vlan,existingOnly:true,veipId:expected.veipId,acsVerified:false};}
  const host=actual.hosts.find(row=>row.id===expected.hostId);if(host.dhcp!=='enable'||actual.hosts.some(row=>row.id!==expected.hostId&&hash(row)!==hash(spec.tr069State.hosts.find(before=>before.id===row.id))))fail('DHCP IP Host belum sesuai');
  return{configured:true,hostId:host.id,veipId:expected.veipId,vlan:100,gemId:expected.gemId,reusedVlan:true,reusedService:true,dhcpAddress:host.ip==='0.0.0.0'?null:host.ip,acsVerified:false};

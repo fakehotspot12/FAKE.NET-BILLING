@@ -133,12 +133,12 @@ async function lookup(data,selector){
 }
 
 async function resolve(data,ticket,devices,options={}){
-  const directory=identity.directory(data),customers=new Map((data.customers||[]).map(row=>[row.id,row]));
+  const directory=identity.directory(data);
   const requested=devices.find(row=>row.id===ticket.oltId);
   let sn=identity.serial(ticket.serialNumber),link=requested?.links?.[sn]||{};
   let conflicting=Boolean(ticket.customerId&&link.customerId&&ticket.customerId!==link.customerId)||autoIdentity.manualConflict(data,requested,{serialNumber:sn});
   const automatic=autoIdentity.customerForTicket(data,ticket,requested);
-  let customer=conflicting?null:customers.get(ticket.customerId)||customers.get(link.customerId)||automatic?.customer||(ticket.scope==='service'?directory.customerForSerial(sn,{nasId:requested?.nasId||ticket.nasId}):null);
+  let customer=conflicting?null:directory.customerById(ticket.customerId)||directory.customerById(link.customerId)||automatic?.customer||(ticket.scope==='service'?directory.customerForSerial(sn,{nasId:requested?.nasId||ticket.nasId}):null);
   let user=customer?directory.userForCustomer(customer):null;
   if(customer&&!directory.compatible(user||customer,{nasId:requested?.nasId||ticket.nasId})){customer=null;user=null;}
   let modem=automatic?.modem||(!conflicting&&autoIdentity.modemForTicket(data,ticket,requested))||null;
@@ -161,7 +161,7 @@ async function resolve(data,ticket,devices,options={}){
   if(sn)await Promise.all(permitted.map(async device=>{try{const snapshot=await (options.snapshot||olt.snapshotFor)(device);for(const onu of snapshot?.onus||[])if((identity.serial(onu.serialNumber)===sn||onu.identifierKind==='mac'&&modem?.interfaceMacs?.includes(onu.serialNumber))&&(!ticket.onuIndex||String(ticket.onuIndex)===String(onu.id))&&(!ticket.pon||!ticket.serialNumber||ticket.pon===onu.ponKey))hits.push({device,onu,snapshot});}catch{}}));
   const hit=hits.length===1?hits[0]:null,device=hit?.device||requested;
   link=hit?.device.links?.[sn]||link;
-  if(!customer&&!conflicting&&link.customerId){const candidate=customers.get(link.customerId),account=candidate&&directory.userForCustomer(candidate);if(candidate&&directory.compatible(account||candidate,{nasId:device?.nasId})){customer=candidate;user=account;}}
+  if(!customer&&!conflicting&&link.customerId){const candidate=directory.customerById(link.customerId),account=candidate&&directory.userForCustomer(candidate);if(candidate&&directory.compatible(account||candidate,{nasId:device?.nasId})){customer=candidate;user=account;}}
   const odpIds=[link.fiberPointId,ticket.fiberPointId,pointId(customer)].filter(Boolean),odp=(data.fiberPoints||[]).find(row=>row.id===odpIds[0]);
   const knownUsername=user?.username||customer?.username||'';
   const observed=hit&&(!ticket.customerId||!conflicting)?olt.lastOptical(hit.snapshot,hit.onu):null,reading=optical(data,ticket,{device,oltReading:observed,modem:!conflicting?modem:null});

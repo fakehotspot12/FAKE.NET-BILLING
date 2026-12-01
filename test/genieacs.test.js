@@ -1846,6 +1846,8 @@ test('WAN deletion accepts one writable instance and rejects protected, stale, m
   target._writable = true;target.Username._value = 'replaced';
   assert.throws(() => genieAcsWan.prepareWanDeletion(raw, payload), /berubah/);
   target.Username._value = 'member';target.X_CMCC_ServiceList._value = 'INTERNET_TR069';
+  assert.equal(genieAcsWan.prepareWanDeletion(raw, deletionPayload(raw)).targetWan, deletionPath);
+  target.X_CMCC_VLANIDMark._value = 100;
   assert.throws(() => genieAcsWan.prepareWanDeletion(raw, deletionPayload(raw)), /dilindungi/);
 });
 
@@ -1860,7 +1862,7 @@ function mockWanDelete(t, raw, mode = '') {
     if (target.pathname.endsWith('/tasks') && options.method === 'POST') {
       const body = JSON.parse(options.body);calls.push(body);lastTask = body.name;
       if (body.name === 'getParameterValues' && mode === 'offline') return Response.json({_id:'probe'}, {status:202});
-      if (body.name === 'getParameterValues' && mode === 'changed') raw.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[1].WANPPPConnection[3].X_CMCC_ServiceList._value = 'TR069';
+      if (body.name === 'getParameterValues' && mode === 'changed') raw.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[1].WANPPPConnection[3].X_CMCC_VLANIDMark._value = 100;
       if (body.name === 'deleteObject' && mode === 'queued') return Response.json({_id:'delete'}, {status:202});
       if (body.name === 'deleteObject' && !['fault','stale-readback'].includes(mode)) delete raw.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[1].WANPPPConnection[3];
       return Response.json({_id: body.name === 'deleteObject' ? 'delete' : 'probe'});
@@ -1877,9 +1879,48 @@ test('deletion identity does not change with the account-specific VLAN display f
   assert.equal(selected.vlan, 101);
   assert.equal(unselected.vlan, null);
   assert.equal(selected.deleteRevision, unselected.deleteRevision);
-  assert.equal(genieAcsWan.prepareWanDeletion(raw, {targetWan:deletionPath, expectedRevision:selected.deleteRevision, confirm:true}).targetWan, deletionPath);
+  assert.throws(() => genieAcsWan.prepareWanDeletion(raw, {targetWan:deletionPath, expectedRevision:selected.deleteRevision, confirm:true}), /VLAN native/);
+});
+test('only native VLAN 100 is protected, regardless of WAN name and combined service labels', () => {
+  for (const vlan of [0, 101, 102, 1111, 4094]) {
+    const raw = deletionFixture('mixed-' + vlan), target = raw.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[1].WANPPPConnection[3];
+    target.X_CMCC_VLANIDMark._value = vlan; target.X_CMCC_ServiceList._value = 'INTERNET_VoIP_TR069'; target.Name._value = 'omci_ipv4_pppoe_1';
+    const summary = genieAcsWan.summarizeWanConnections(raw), row = summary.rows.find(row => row.id === deletionPath);
+    assert.equal(row.protected, false); assert.equal(row.mode, 'pppoe'); assert.equal(row.deletable, true); assert.equal(row.editable, true);
+    assert.equal(genieAcsWan.prepareWanDeletion(raw, deletionPayload(raw)).targetWan, deletionPath);
+    assert.equal(summary.rows.find(row => row.vlan === 100).protected, true);
+  }
+});
+test('native VLAN 100 cannot be bypassed by a service label, missing VLAN value, or display fallback', () => {
+  const raw = deletionFixture('protected-native'), target = raw.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[1].WANPPPConnection[3];
+  target.X_CMCC_VLANIDMark._value = 100; target.X_CMCC_ServiceList._value = 'INTERNET';
+  assert.throws(() => genieAcsWan.prepareWanDeletion(raw, deletionPayload(raw)), /dilindungi/);
+  delete target.X_CMCC_VLANIDMark; target.Name._value = 'Internet'; raw.VirtualParameters = { wanVlan: { _value: 101 } };
+  assert.throws(() => genieAcsWan.prepareWanDeletion(raw, deletionPayload(raw)), /VLAN native/);
+});
+test('an address-only IP object cannot inherit a sibling PPP VLAN as sufficient delete authority', () => {
+  const raw = deletionFixture('incomplete-ip-host'), parent = raw.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[1];
+  parent['X_CT-COM_WANGponLinkConfig'] = { VLANIDMark: { _value: 101 } };
+  parent.WANIPConnection[2] = { _object: true, _writable: true, ExternalIPAddress: { _value: '192.0.2.18' }, MACAddress: { _value: '001122334455' } };
+  const path = 'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANIPConnection.2', row = genieAcsWan.summarizeWanConnections(raw).rows.find(row => row.id === path);
+  assert.equal(row.vlan, 101); assert.equal(row.deletable, false); assert.equal(row.editable,false);assert.equal(row.bindingEditable,false);assert.match(row.deleteReason, /Identitas WAN belum lengkap/);
+  assert.throws(() => genieAcsWan.prepareWanDeletion(raw, { targetWan: path, expectedRevision: row.deleteRevision, confirm: true }), /Identitas WAN belum lengkap/);
+});
+test('deleting an inherited-VLAN WAN rechecks the native parent VLAN instead of trusting its display', () => {
+  const raw = deletionFixture('inherited-vlan'), parent = raw.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[1];
+  const target = parent.WANPPPConnection[3]; delete target.X_CMCC_VLANIDMark; target.X_CT_COM_Unrelated = { _value: 'unchanged' };
+  parent['X_CT-COM_WANGponLinkConfig'] = { VLANIDMark: { _value: 101 } };
+  const plan = genieAcsWan.prepareWanDeletion(raw, deletionPayload(raw));
+  assert(plan.readParameters.includes('InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.X_CT-COM_WANGponLinkConfig.VLANIDMark'));
+  parent['X_CT-COM_WANGponLinkConfig'].VLANIDMark._value = 100;
+  assert.throws(() => genieAcsWan.prepareWanDeletion(raw, deletionPayload(raw)), /dilindungi/);
 });
 const deletionSettings = {enabled:true, baseUrl:'http://delete-acs.example.test', connectionRequest:false};
+test('WAN deletion rejects a different ONU serial before any CPE task', async t => {
+  const raw = deletionFixture('delete-sn-guard'), mock = mockWanDelete(t, raw);
+  await assert.rejects(genieAcs.deleteWan(deletionSettings, raw._id, { ...deletionPayload(raw), expectedSerialNumber: 'HWTC11223344' }), /SN modem berbeda/);
+  assert.deepEqual(mock.calls, []);
+});
 test('delete WAN sends one exact DeleteObject and preserves the shared management WAN and sibling', async t => {
   const raw = deletionFixture('delete-success'), payload = deletionPayload(raw), parent = raw.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[1];
   const before = JSON.stringify({management: parent.WANIPConnection, sibling: parent.WANPPPConnection[1]});

@@ -9,7 +9,7 @@ const automatic=require('./olt-auto-identity');
 const plans=new Map(),previews=new Map(),locks=new Set();
 const TTL=5*60*1000,ACTIVE_WINDOW=15*60*1000,MAX_PLANS=128;
 const clean=value=>String(value||'').trim();
-const labels={missing:'Tidak ada',offline:'Offline terverifikasi',online:'Masih online',unknown:'Belum terverifikasi',unavailable:'Belum dapat diperiksa',ready:'Siap dihapus',skipped:'Tidak diproses',preserved:'Dipertahankan',deleted:'Berhasil dihapus',failed:'Belum berhasil',pending:'Menunggu verifikasi',simulated:'Simulasi'};
+const labels={missing:'Tidak ada',offline:'Offline (sudah diperiksa)',online:'Masih online',unknown:'Status belum pasti',unavailable:'Belum dapat diperiksa',ready:'Siap dihapus',skipped:'Tidak diproses',preserved:'Dipertahankan',deleted:'Berhasil dihapus',failed:'Belum berhasil',pending:'Menunggu pemeriksaan',simulated:'Simulasi'};
 const state=(value,reason='')=>({state:value,label:labels[value]||value,...(reason?{reason}: {})});
 function error(message,status=400){const value=new Error(message);value.status=status;return value;}
 function permission(data,device,actor,cascade){
@@ -70,7 +70,7 @@ async function preview(data,device,serial,selector,actor,options={}){
 }
 function summary(oltResult,acsResult,cascade){
   const oltDone=['deleted','missing'].includes(oltResult.state),acsDone=['deleted','missing','skipped','preserved'].includes(acsResult.state),complete=oltDone&&acsDone;
-  const message=!oltDone?'Penghapusan OLT belum terverifikasi. ACS tidak dihapus.':!cascade?'Data OLT selesai dihapus. Data billing tetap tersimpan.':acsResult.state==='preserved'?'Data OLT selesai diproses. ACS dipertahankan untuk melindungi modem yang masih digunakan.':!acsDone?'OLT selesai diproses; ACS belum berhasil. Periksa ulang untuk melanjutkan tahap ACS saja.':'Data OLT dan ACS selesai diproses. Member, invoice, dan transaksi tetap tersimpan.';
+  const message=!oltDone?'Penghapusan ONU di OLT belum dapat dipastikan. Data ACS tidak dihapus.':!cascade?'ONU sudah tidak ada di OLT. Data billing tetap tersimpan.':acsResult.state==='preserved'?'ONU sudah tidak ada di OLT. Data ACS dipertahankan agar modem yang masih dipakai tetap aman.':!acsDone?'ONU sudah tidak ada di OLT, tetapi data ACS belum berhasil dihapus. Periksa ulang untuk melanjutkan penghapusan di ACS.':'Penghapusan ONU di OLT dan ACS selesai. Data pelanggan, invoice, dan transaksi tetap tersimpan.';
   return {complete,partial:oltDone&&!acsDone,warning:acsResult.state==='preserved',canRetry:!complete||acsResult.state==='preserved',cascade,olt:oltResult,acs:acsResult,message};
 }
 async function remove(data,device,serial,payload,actor,options={}){

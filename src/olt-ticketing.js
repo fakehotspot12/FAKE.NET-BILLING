@@ -39,19 +39,29 @@ function eligibleUsers(data) {
     && auth.hasPermission(auth.publicUser(user), 'olt:tickets:write'));
 }
 
+function recipientAccess(user) {
+  if (user.active === false) return null;
+  const safe = auth.publicUser(user), billing = ['finance', 'collector'].includes(user.role);
+  if (!billing && !auth.hasPermission(safe, 'olt:tickets:write')) return null;
+  return { safe, billing, scopes: billing ? ['billing'] : ['admin', 'owner', 'secretary'].includes(user.role) ? ['technical', 'billing'] : ['technical'],
+    canReceive: auth.hasPermission(safe, billing ? 'olt:tickets:read' : 'olt:tickets:write') };
+}
+
 function recipientOptions(data) {
   const directory=require('./network-identity').directory(data);
-  return (data.users||[]).filter(user=>user.active!==false&&(auth.hasPermission(auth.publicUser(user),'olt:tickets:write')||['finance','collector'].includes(user.role))).map(user=>{
-    const safe=auth.publicUser(user),billing=['finance','collector'].includes(user.role),locks=safe.lockedNasIds||[];
+  return (data.users||[]).flatMap(user=>{
+    const access=recipientAccess(user);if(!access)return[];
+    const {safe,billing,scopes,canReceive}=access,locks=safe.lockedNasIds||[];
     const nasNames=!locks.length||locks.includes('all')?['Semua NAS']:[...new Set([...(data.radiusNas||[]),...(data.monitoringTargets||[])].filter(row=>locks.some(id=>directory.aliasesFor(id).includes(String(row.id).toLowerCase()))).map(row=>row.name).filter(Boolean))];
-    const scopes=billing?['billing']:['admin','owner','secretary'].includes(user.role)?['technical','billing']:['technical'];
-    return{id:user.id,name:user.name||user.username,role:user.role,phone:phoneFor(user),scope:billing?'billing':'technical',scopes,canReceive:auth.hasPermission(safe,billing?'olt:tickets:read':'olt:tickets:write'),nasNames};
+    return[{id:user.id,name:user.name||user.username,role:user.role,phone:phoneFor(user),scope:billing?'billing':'technical',scopes,canReceive,nasNames}];
   });
 }
 
 function notificationUsers(data, scope) {
-  const allowed=new Set(recipientOptions(data).filter(row=>row.canReceive&&(!scope||row.scopes.includes(scope))).map(row=>row.id));
-  return (data.users||[]).filter(user=>allowed.has(user.id));
+  return (data.users||[]).filter(user=>{
+    const access=recipientAccess(user);
+    return access?.canReceive&&(!scope||access.scopes.includes(scope));
+  });
 }
 
 function settingsFor(data) {

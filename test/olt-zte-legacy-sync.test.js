@@ -1,6 +1,57 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),fns=require('./helpers/olt-settings-fixture'),tr=require('../src/olt-zte-tr069'),acs=require('../src/olt-zte-acs'),urls=require('../src/olt-zte-url-sync'),vlans=require('../src/olt-zte-vlan-sync'),pnp=require('../src/olt-zte-pnp'),policy=require('../src/olt-onu-policy');
 const URL='http://192.0.2.10:7547/',REV='11111111-1111-4111-8111-111111111111';
+function managementFixture(partial=true){
+ const f=fns.fixture();f.model.management=[];f.model.onu.services[0].vlan=f.model.onu.services[0].userVlan=100;
+ f.model.onu.gems.push({id:2,tcont:1,downstream:'DOWN60'});f.model.onu.services.push({id:2,gem:2,userVlan:101,vlan:101});
+ f.model.extra=['flow mode 1 tag-filter vlan-filter untag-filter discard','flow 1 pri 0 vlan 100','gemport 1 flow 1','flow 2 switch switch_0/1','flow mode 2 tag-filter vlan-filter untag-filter discard','flow 2 pri 0 vlan 101','gemport 2 flow 2','switchport-bind switch_0/1 iphost 1','switchport-bind switch_0/1 veip 1',...(partial?['tr069-mgmt 1 acs '+URL]:[])];
+ return f;
+}
+function managementResponse(commands,model){return{success:true,submitted:commands.includes('configure terminal'),outputs:commands.map(command=>{
+ let stdout;if(/^tr069-mgmt \d+ state /.test(command)){const prefix=command.split(' ').slice(0,2).join(' ')+' ';model.extra=model.extra.filter(line=>!line.startsWith(prefix));model.extra.push(command);stdout='OLT(gpon-onu-mng '+model.onu.address+')#';}
+ else stdout=fns.reply(command,model);return{command,stdout};
+})};}
+test('management DHCP reuses legacy VLAN100 flow while preserving the existing ACS URL and Internet',()=>{
+ const f=managementFixture(),before=fns.snapshot(f),original=structuredClone(f.model),native=acs.build(before.state,{enabled:false,managementEnabled:true,acsUrl:''},'management');
+ assert.deepEqual(native.interfaceAdd,[]);assert.equal(native.hostId,1);assert(!native.managementWrites.some(line=>/^(?:no |flow |gemport |service |tr069-mgmt |switchport-bind )/.test(line)));
+ const actual=acs.verifyResult(managementResponse(acs.writeCommands({...before,native}),f.model),{...before,native});assert(actual.configured);assert.deepEqual(f.model.onu,original.onu);assert(f.model.extra.includes('tr069-mgmt 1 acs '+URL));assert.equal(tr.serviceRoute(fns.snapshot(f).state,100).format,'flow');
+});
+test('combined legacy management and TR069 completes one URL-only declaration without rewriting a service',()=>{
+ const f=managementFixture(),before=fns.snapshot(f),config={enabled:true,managementEnabled:true,acsUrl:URL},native=acs.build(before.state,config,'enable');
+ assert.deepEqual(native.interfaceAdd,[]);assert.equal(native.managementReplace.length,1);assert.equal(native.managementReplace[0].before,'tr069-mgmt 1 acs '+URL);assert.equal(native.veipId,1);
+ assert(!native.managementWrites.some(line=>/^(?:no |flow |gemport |service )/.test(line)));
+ const result=acs.verifyResult(managementResponse(acs.writeCommands({...before,native}),f.model),{...before,native});assert(result.configured);assert.equal(f.model.extra.filter(line=>line.startsWith('tr069-mgmt ')).length,1);assert.deepEqual(acs.build(fns.snapshot(f).state,config).managementWrites,[]);
+});
+test('URL-only activation on a verified legacy path does not add or change IP Hosts',()=>{
+ const f=managementFixture(),initial=fns.snapshot(f),management=acs.build(initial.state,{enabled:false,managementEnabled:true,acsUrl:''},'management');managementResponse(acs.writeCommands({...initial,native:management}),f.model);
+ const before=fns.snapshot(f),native=acs.build(before.state,{enabled:true,managementEnabled:false,acsUrl:URL},'enable');
+ assert(native.existingOnly);assert.deepEqual(native.managementWrites,['tr069-mgmt 1 state unlock tag pri 0 vlan 100 acs '+URL]);
+ const raw=managementResponse(acs.writeCommands({...before,native}),f.model);assert(acs.verifyResult(raw,{...before,native}).configured);const actual=tr.inspect(raw,{...before.value,tr069:native.config},true);assert.deepEqual(actual.hosts,before.state.hosts);assert.deepEqual(actual.unit,before.state.unit);
+});
+test('a URL-only declaration without a proven management host never implies an existing VLAN or WAN',()=>{
+ const f=managementFixture(),before=fns.snapshot(f);assert.throws(()=>acs.build(before.state,{enabled:true,managementEnabled:false,acsUrl:URL}),/IP Host VLAN100/);assert(!f.model.extra.some(line=>line.startsWith('ip-host ')));
+});
+test('legacy DHCP may bind only the switch already proven by its exact VEIP flow',()=>{
+ const f=managementFixture(false),state=fns.snapshot(f).state;state.management=state.management.filter(line=>line!=='switchport-bind switch_0/1 iphost 1');
+ const plan=tr.plan(state,{enabled:false,managementEnabled:true,acsUrl:''});assert(plan.writes.includes('switchport-bind switch_0/1 iphost 1'));assert(!plan.writes.some(line=>/\b(?:ethuni|wifi|veip)\b/.test(line)));
+ state.management.push('switchport-bind switch_0/2 iphost 1');assert.throws(()=>tr.plan(state,{enabled:false,managementEnabled:true,acsUrl:''}),/switch flow/);
+});
+test('legacy VLAN100 management still refuses duplicate GEM routes, translated services and invalid flows',()=>{
+ for(const alter of[state=>state.management.push('gemport 3 flow 1'),state=>state.management.push('flow 3 pri 0 vlan 100'),state=>state.unit.services[0].userVlan=99,state=>state.unit.services.push({id:3,gem:1,userVlan:102,vlan:102}),state=>state.management=state.management.filter(line=>!line.includes(' veip '))]){
+  const f=managementFixture(),state=fns.snapshot(f).state;alter(state);assert.throws(()=>tr.plan(state,{enabled:true,managementEnabled:true,acsUrl:URL}),/ambigu|tunggal/);
+ }
+});
+test('partial TR069 requires a unique native VEIP and does not replace an unapproved ACS URL',()=>{
+ for(const declaration of['tr069-mgmt 2 acs '+URL,'tr069-mgmt 1 acs http://192.0.2.99:7547/']){
+  const f=managementFixture(false),state=fns.snapshot(f).state;state.management.push(declaration);assert.throws(()=>tr.plan(state,{enabled:true,managementEnabled:true,acsUrl:URL}),/VEIP|ACS existing/);
+ }
+ const f=managementFixture(),state=fns.snapshot(f).state;state.management.push('tr069-mgmt 1 state unlock tag pri 0 vlan 100 acs '+URL);assert.throws(()=>tr.plan(state,{enabled:true,managementEnabled:true,acsUrl:URL}),/belum tunggal/);
+});
+test('native TR069 verification allows only its planned partial replacement and preserves every legacy flow',()=>{
+ const f=managementFixture(),before=fns.snapshot(f),config={enabled:true,managementEnabled:true,acsUrl:URL},value={...before.value,tr069:config},tr069Plan=tr.plan(before.state,config),spec={value,tr069State:before.state,tr069Plan};
+ const raw=managementResponse(tr.writeCommands(spec),f.model);assert(tr.verifyResult(raw,spec).configured);
+ f.model.extra=f.model.extra.filter(line=>line!=='flow 2 pri 0 vlan 101');assert.throws(()=>tr.verifyResult(managementResponse(tr.commands(value),f.model),spec),/belum terbaca sesuai/);
+});
 function fixture(){const f=fns.fixture(),pon=f.model.onu.address.split(':')[0];f.pon=pon;f.model.management=[];f.model.extra=['flow mode 1 tag-filter vlan-filter untag-filter discard','flow 1 pri 0 vlan 101','gemport 1 flow 1','switchport-bind switch_0/1 veip 1'];f.device.onuAcs={enabled:true,managementEnabled:false,acsUrl:URL};const connection=pnp.signature({...f.device,updatedAt:''}),updatedAt=new Date().toISOString();f.device.onuPnpPresets={[pon]:{ponKey:pon,vlans:[100,101,102,1011],vlanMode:'selected',bandwidthMode:'auto60',bandwidth:'UP60',onuType:'',requestedEnabled:true,tr069:f.device.onuAcs,connection,revision:REV,updatedAt}};f.device.onuRegistration={[pon]:{enabled:true,presetRevision:REV,connection,actorId:f.actor.id,updatedAt}};f.snapshot={inventoryAvailable:true,checkedAt:new Date().toISOString(),onus:[{id:f.model.onu.address,ponKey:pon,serialNumber:f.model.onu.serialNumber,name:'ONU Sebelum Ceklist',status:'online',model:f.model.onu.type,modelSource:'zte-configured-type'}]};return f;}
 function response(commands,model){return{success:true,submitted:commands.includes('configure terminal'),outputs:commands.map(command=>{let stdout;if(/^show vlan \d+$/.test(command))stdout='vlanid :'+command.split(' ')[2]+'\nOLT#';else if(/^tr069-mgmt \d+ state |^flow |^gemport \d+ flow /.test(command)){model.extra.push(command);stdout='OLT(gpon-onu-mng '+model.onu.address+')#';}else stdout=fns.reply(command,model);return{command,stdout};})};}
 const options=(f,module,sent=[])=>({snapshot:async()=>f.snapshot,persist:async(device,id,item)=>module.record(device,id,item),validate:async()=>{},transportOptions:{transports:{commands:async({commands})=>{sent.push(...commands);return response(commands,f.model);}}}});

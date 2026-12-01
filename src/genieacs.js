@@ -2460,8 +2460,8 @@ async function onuWanAddresses(settings = {}, serialNumber = '') {
   const now=Date.now(),inform=Date.parse(device._lastInform||'');
   return genieAcsWan.summarizeWanConnections(device).rows.map(row=>{
     const path=row.basePath+'.ExternalIPAddress',node=path.split('.').reduce((value,key)=>value?.[key],device),ip=cleanText(getPathValue(device,path)),at=Date.parse(node?._timestamp||'');
-    return{vlan:row.vlan,mode:row.objectType==='WANPPPConnection'?'pppoe':row.addressingType?.toLowerCase()==='static'?'static':'dhcp',ip,status:row.status,service:row.serviceList,checkedAt:node?._timestamp||'',fresh:/^(?:connected|up)$/i.test(String(row.status).trim())&&Number.isFinite(inform)&&Number.isFinite(at)&&inform<=now+30000&&at<=now+30000&&now-inform<300000&&now-at<300000};
-  }).filter(row=>require('node:net').isIP(row.ip)===4&&row.ip!=='0.0.0.0');
+    return{deviceId:device._id,serialNumber:actual,targetWan:row.basePath,deleteRevision:row.deleteRevision,deletable:row.deletable,editable:row.editable||row.bindingEditable,deleteReason:row.deleteReason,protected:row.protected,label:row.label,vlan:row.vlan,mode:row.objectType==='WANPPPConnection'?'pppoe':row.addressingType?.toLowerCase()==='static'?'static':'dhcp',ip:require('node:net').isIP(ip)===4&&ip!=='0.0.0.0'?ip:'',status:row.status,service:row.serviceList,checkedAt:node?._timestamp||'',fresh:/^(?:connected|up)$/i.test(String(row.status).trim())&&Number.isFinite(inform)&&Number.isFinite(at)&&inform<=now+30000&&at<=now+30000&&now-inform<300000&&now-at<300000};
+  });
 }
 
 async function getWanConfiguration(settings = {}, deviceId = '', options = {}) {
@@ -3004,6 +3004,9 @@ async function deleteWan(settings = {}, deviceId = '', payload = {}) {
     try {
       let raw = await getRawDevice(cfg, cleanId, { refresh: true });
       if (!raw || raw._id !== cleanId) throw new Error('Perangkat GenieACS tidak ditemukan');
+      const expectedSerial = cleanText(payload.expectedSerialNumber);
+      const serialMatches = value => !expectedSerial || normalizeSerialNumber(value?._deviceId?._SerialNumber || getPathValue(value, 'InternetGatewayDevice.DeviceInfo.SerialNumber') || getPathValue(value, 'Device.DeviceInfo.SerialNumber')) === normalizeSerialNumber(expectedSerial);
+      if (!serialMatches(raw)) throw new Error('SN modem berbeda dari ONU yang dipilih; periksa ulang sebelum menghapus WAN');
       let plan = genieAcsWan.prepareWanDeletion(raw, payload);
       const pending = await requestJson(cfg, '/tasks/', { query: { query: JSON.stringify({ device: cleanId, name: 'deleteObject', objectName: plan.targetWan }), limit: '2' } });
       if (!Array.isArray(pending) || pending.length) throw new Error('Penghapusan WAN ini masih diproses; periksa ulang nanti');
@@ -3015,6 +3018,7 @@ async function deleteWan(settings = {}, deviceId = '', payload = {}) {
       await assertNoTaskFault(cfg, cleanId, probe, 'Pembacaan WAN sebelum hapus');
       raw = await getRawDevice(cfg, cleanId, { refresh: true });
       if (!raw || raw._id !== cleanId) throw new Error('Identitas modem belum terverifikasi');
+      if (!serialMatches(raw)) throw new Error('SN modem berubah saat diperiksa; penghapusan WAN dibatalkan');
       plan = genieAcsWan.prepareWanDeletion(raw, payload);
       const result = await task(cfg, cleanId, { name: 'deleteObject', objectName: plan.targetWan, expiry: 30 });
       if (result?._id) taskIds.push(cleanText(result._id));
