@@ -31,38 +31,60 @@ const connectionNames = knownPaths.map(rows => Array.from(rows, item => item.pat
 const connectionValues = connectionNames.map(names => names.map(path => declare(path, { value: 1 })));
 commit();
 
-let result = "";
+const requestHosts = [];
 for (const rows of connectionValues) {
   for (const row of rows) {
-    result = hostFromUrl(row.value && row.value[0]);
-    if (result) break;
+    const host = hostFromUrl(row.value && row.value[0]);
+    if (host && !requestHosts.includes(host)) requestHosts.push(host);
   }
-  if (result) break;
 }
-if (!result) {
-  const knownAddresses = addressPaths.map(path => declare(path, { path: 1 }));
-  commit();
-  const addressNames = knownAddresses.map(rows => Array.from(rows, item => item.path));
-  const addresses = addressNames.map(names => names.map(path => ({
-    address: declare(path, { value: 1 }),
-    metadataPaths: declare(path.replace(/\.(?:ExternalIPAddress|IPv4Address\.\d+\.IPAddress)$/, ".*"), { path: 1 })
-  })));
-  commit();
-  const metadataNames = ["Name", "Alias", "ConnectionType", "X_HW_SERVICELIST", "X_FH_ServiceList", "X_CT-COM_ServiceList", "X_CMCC_ServiceList", "X_ZTE-COM_ServiceList", "X_GC_ServiceList"];
-  const metadataPaths = addresses.map(rows => rows.map(row => Array.from(row.metadataPaths, item => item.path).filter(path => metadataNames.includes(path.split(".").pop()))));
-  const cachedValues = addresses.map((rows, i) => rows.map((row, j) => ({
-    address: row.address,
-    metadata: metadataPaths[i][j].map(path => declare(path, { value: 1 }))
-  })));
-  commit();
-  for (const rows of cachedValues) {
-    for (const row of rows) {
-      const metadata = row.metadata.map(item => String(item.value && item.value[0] || "")).join(" ");
-      if (!/TR[-_ ]?069|CWMP/i.test(metadata) || /bridge/i.test(metadata)) continue;
-      result = validIp(row.address.value && row.address.value[0]);
-      if (result) break;
-    }
-    if (result) break;
+
+const knownAddresses = addressPaths.map(path => declare(path, { path: 1 }));
+commit();
+const addressNames = knownAddresses.map(rows => Array.from(rows, item => item.path));
+const addresses = addressNames.map(names => names.map(path => ({
+  path,
+  address: declare(path, { value: 1 }),
+  metadataPaths: declare(path.replace(/\.(?:ExternalIPAddress|IPv4Address\.\d+\.IPAddress)$/, ".*"), { path: 1 })
+})));
+commit();
+const metadataNames = ["Name", "Alias", "ConnectionType", "ConnectionStatus", "Status", "Enable", "X_HW_SERVICELIST", "X_HW_ExServiceList", "X_FH_ServiceList", "X_CT-COM_ServiceList", "X_CMCC_ServiceList", "X_ZTE-COM_ServiceList", "X_GC_ServiceList"];
+const metadataPaths = addresses.map(rows => rows.map(row => Array.from(row.metadataPaths, item => item.path).filter(path => metadataNames.includes(path.split(".").pop()))));
+const cachedValues = addresses.map((rows, i) => rows.map((row, j) => ({
+  path: row.path,
+  address: row.address,
+  metadata: metadataPaths[i][j].map(path => declare(path, { value: 1 }))
+})));
+commit();
+
+const candidates = [];
+for (const rows of cachedValues) {
+  for (const row of rows) {
+    const ip = validIp(row.address.value && row.address.value[0]);
+    if (!ip) continue;
+    const metadata = new Map(row.metadata.map(item => [item.path.split(".").pop(), item.value && item.value[0]]));
+    const enabled = metadata.get("Enable");
+    const status = String(metadata.get("ConnectionStatus") || metadata.get("Status") || "").trim();
+    if (enabled === false || /^(?:0|false|no|disabled)$/i.test(String(enabled))) continue;
+    if (status && !/^(?:connected|up|online|active|enabled)$/i.test(status)) continue;
+    const labels = [metadata.get("Name"), metadata.get("Alias")].filter(Boolean).join(" ");
+    if (/bridge/i.test(String(metadata.get("ConnectionType") || "") + " " + labels)) continue;
+    const services = [...metadata].filter(([key]) => /servicelist/i.test(key)).map(([, value]) => String(value || "")).filter(Boolean).join(" ");
+    // Service flags outrank legacy WAN names; prefer a separate routed management WAN.
+    const purpose = services || labels;
+    if (!/TR[-_ ]?069|CWMP/i.test(purpose)) continue;
+    const rank = (/internet/i.test(purpose) ? 0 : 4) + (/WANPPPConnection/.test(row.path) ? 0 : 2);
+    candidates.push({ ip, rank });
   }
+}
+
+let result = "";
+if (candidates.length) {
+  const rank = Math.max(...candidates.map(row => row.rank));
+  const best = [...new Set(candidates.filter(row => row.rank === rank).map(row => row.ip))];
+  result = rank === 0 && requestHosts.length ? requestHosts[0]
+    : best.length === 1 ? best[0] : requestHosts.find(ip => best.includes(ip)) || "";
+} else {
+  result = requestHosts[0] || "";
 }
 return { writable: false, value: [result, "xsd:string"] };

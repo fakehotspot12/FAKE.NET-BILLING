@@ -12,7 +12,7 @@ function reply(command,m){
  if(command==='show onu running config '+iface)return base.reply(command,m).replace('!\n',m.trLines.join('\n')+'\n!\n');
  if(command==='show gpon remote-onu ip-host '+iface)return[1,2].map(id=>`Host ID: ${id}\nIP addres: 0.0.0.0\nDHCP enable: ${id===1&&m.trLines.some(line=>line.startsWith('ip-host 1 '))?'enable':'disable'}\nCurrent IP address: 0.0.0.0\n`).join('\n')+'OLT#';
  let match;if((match=command.match(/^service (FBACS100) gemport (\d+) vlan (\d+)$/))){m.management.push({name:match[1],gem:Number(match[2]),vlan:Number(match[3])});return`OLT(gpon-onu-mng ${m.onu.address})#`;}
- if(/^(?:switchport-bind |ip-host |vlan-filter|tr069-mgmt )/.test(command)){if(!m.trLines.includes(command))m.trLines.push(command);return`OLT(gpon-onu-mng ${m.onu.address})#`;}
+ if(/^(?:switchport-bind |ip-host |vlan-filter|tr069-mgmt |wan \d+ service )/.test(command)){if(!m.trLines.includes(command))m.trLines.push(command);return`OLT(gpon-onu-mng ${m.onu.address})#`;}
  return base.reply(command,m);
 }
 const response=(commands,m)=>({success:true,submitted:commands.includes('configure terminal'),outputs:commands.map(command=>({command,stdout:reply(command,m)}))});

@@ -115,15 +115,15 @@ async function readState(data,device,selection,options){
  const[,context,transport]=await vendors.loadLibrary();return context.withContext(data,device,async()=>inspect(await transport.executeOltCommands({olt:vendors.legacyDevice(device),password:context.decryptSecret(device.cliPasswordEnc),commands:readCommands(selection),timeoutMs:17000}),selection),{...(options.transportOptions||{}),allowZteDevRead:options.explicitDevAccess===true,cliQueue:true,timeoutMs:18000});
 }
 async function prepare(data,device,actor,input,options={}){
- pnp.check(data,device,actor);if(!['standards','onu','custom'].includes(input.kind))fail('Jenis perubahan bandwidth tidak valid',400);
- const now=Date.now(),key=pnp.signature(device);if(pending.has(device.id)||pending.size>=2||now-(attempts.get(key)||0)<3000)fail('Pemeriksaan bandwidth sedang berjalan; tunggu sebentar',429);
- pending.add(device.id);attempts.set(key,now);while(attempts.size>64)attempts.delete(attempts.keys().next().value);
+ (input.kind==='onu'?pnp.checkOnu:pnp.check)(data,device,actor);if(!['standards','onu','custom'].includes(input.kind))fail('Jenis perubahan bandwidth tidak valid',400);
+ const now=Date.now(),key=pnp.signature(device),attemptKey=key+':'+actor.id;if(pending.has(device.id)||pending.size>=2||now-(attempts.get(attemptKey)||0)<3000)fail('Pemeriksaan bandwidth sedang berjalan; tunggu sebentar',429);
+ pending.add(device.id);attempts.set(attemptKey,now);while(attempts.size>64)attempts.delete(attempts.keys().next().value);
  try{input=profileSelection(device,input);const selection=input.kind==='onu'?target(input):null,state=await readState(data,device,selection,options),value=build(state,input);for(const[token,row]of plans)if(row.expires<=now)plans.delete(token);while(plans.size>=64)plans.delete(plans.keys().next().value);
-  const token=crypto.randomBytes(24).toString('base64url');plans.set(token,{deviceId:device.id,signature:key,actorId:actor.id,state,value,expires:Date.now()+PLAN_MS});return{token,revision:device.updatedAt||'',value};
+  const token=crypto.randomBytes(24).toString('base64url');plans.set(token,{deviceId:device.id,signature:key,actorId:actor.id,state,value,requested:structuredClone(input),expires:Date.now()+PLAN_MS});return{token,revision:device.updatedAt||'',value};
  }finally{pending.delete(device.id);}
 }
 async function execute(data,device,actor,input,options={}){
- pnp.check(data,device,actor);const plan=plans.get(input.token);
+ const plan=plans.get(input.token);(plan?.value.kind==='onu'?pnp.checkOnu:pnp.check)(data,device,actor);
  if(!plan||plan.expires<=Date.now()||plan.actorId!==actor.id||plan.deviceId!==device.id||plan.signature!==pnp.signature(device)||input.revision!==(device.updatedAt||'')||input.confirmId!==device.id||input.confirmTarget!==(plan.value.target?.serialNumber||(plan.value.kind==='custom'?plan.value.policies[0].kbps+'/'+(plan.value.policies[0].downloadKbps??plan.value.policies[0].kbps):'60/120'))||input.confirmImpact!==true)fail('Konfirmasi profil bandwidth tidak sesuai');
  assertProfile(device,plan.value);if(plan.value.allocation?.sharedUpload&&input.confirmSharedUpload!==true)fail('Konfirmasi dampak upload bersama pada VLAN lain di ONU ini.',400);
  if(plan.value.policies.some(policy=>policy.requiresReservationConfirmation)&&input.confirmReservedBandwidth!==true)fail('Konfirmasi penggunaan profil existing dengan reservasi bandwidth pada PON ini.',400);
@@ -131,13 +131,14 @@ async function execute(data,device,actor,input,options={}){
  if(typeof options.beforeSend!=='function'||typeof options.afterSend!=='function')fail('Pencatatan audit perubahan bandwidth wajib tersedia');
  if(process.env.MIGRATION_MODE==='1'&&options.explicitDevAccess!==true)fail('Perubahan bandwidth pada Dev memerlukan izin eksplisit');
  if(pending.has(device.id)||pending.size>=2||require('./olt-zte-registration').isBusy(device.id)||require('./olt-zte-bridge').isBusy(device.id)||require('./olt-pon').isBusy?.(device.id))fail('Tunggu operasi OLT lainnya selesai sebelum mengubah profil.',429);pending.add(device.id);plan.used=true;
- try{await options.beforeSend(plan.value);const[,context,transport]=await vendors.loadLibrary();let result;
-  try{result=await context.withContext(data,device,()=>{context.authorizeBandwidthOperation(plan.state,plan.value);return transport.executeOltCommands({olt:vendors.legacyDevice(device),password:context.decryptSecret(device.cliPasswordEnc),commands:writeCommands(plan.state,plan.value),timeoutMs:17000});},{...(options.transportOptions||{}),allowZteDevRead:options.explicitDevAccess===true,bandwidthActionAllowed:true,explicitDevBandwidthAction:options.explicitDevAccess===true,cliQueue:true,timeoutMs:18000});}catch{result={success:false,submitted:null};}
-  let verified=false,actual=null;if(result.success)try{actual=verifyResult(result,plan);verified=true;}catch{}
+ try{let selected=plan;if(options.rebaseLatest===true&&plan.value.target){const state=await readState(data,device,plan.value.target,options),value=build(state,profileSelection(device,plan.requested));assertProfile(device,value);if(value.allocation?.sharedUpload&&input.confirmSharedUpload!==true)fail('Pemakaian T-CONT bersama berubah. Baca ulang dampaknya.');if(value.policies.some(row=>row.requiresReservationConfirmation)&&input.confirmReservedBandwidth!==true)fail('Reservasi bandwidth berubah. Konfirmasi ulang profil.');selected={...plan,state,value};}
+  const[,context,transport]=await vendors.loadLibrary();let result,admissionError;
+  try{result=await context.withContext(data,device,()=>{context.authorizeBandwidthOperation(selected.state,selected.value);return transport.executeOltCommands({olt:vendors.legacyDevice(device),password:context.decryptSecret(device.cliPasswordEnc),commands:writeCommands(selected.state,selected.value),timeoutMs:17000});},{...(options.transportOptions||{}),beforeCliSession:async()=>{try{if(plan.expires<=Date.now())fail('Rencana bandwidth kedaluwarsa');(selected.value.kind==='onu'?pnp.checkOnu:pnp.check)(data,device,actor);await options.beforeSend(selected.value);}catch(error){admissionError=error;throw error;}},allowZteDevRead:options.explicitDevAccess===true,bandwidthActionAllowed:true,explicitDevBandwidthAction:options.explicitDevAccess===true,cliQueue:true,timeoutMs:18000});}catch{if(admissionError)throw admissionError;result={success:false,submitted:null};}
+  let verified=false,actual=null;if(result.success)try{actual=verifyResult(result,selected);verified=true;}catch{}
   const submitted=result.submitted===true,uncertain=result.submitted==null||submitted&&!verified;
   profiles.invalidate(device);const catalogue=require('./olt-zte-catalogue');if(actual)catalogue.updateBandwidth(device,actual.catalogue);else catalogue.invalidate(device);pnp.invalidate(device);
   plan.result={ok:verified,verified,submitted,uncertain,message:verified?(plan.value.target?'Bandwidth layanan ONU terpilih berhasil diubah; VLAN dan preset PON tetap.':'Profil best-effort 60/120 Mbps tersedia. ONU dan preset PON belum diubah.'):uncertain?'Hasil belum pasti. Baca ulang OLT; tidak ada pengiriman ulang otomatis.':'Perubahan belum diterapkan. Baca kembali OLT.'};
-  try{await options.afterSend(plan.result,plan.value);}catch{plan.result.persistenceWarning=true;plan.result.message+=' Pencatatan hasil belum berhasil.';}return structuredClone(plan.result);
+  try{await options.afterSend(plan.result,selected.value);}catch{plan.result.persistenceWarning=true;plan.result.message+=' Pencatatan hasil belum berhasil.';}return structuredClone(plan.result);
  }finally{pending.delete(device.id);}
 }
 module.exports={policy,customPolicy,nativePolicy,nativeProfileStatus,assertProfile,inspect,build,readCommands,writeCommands,verifyStep,verifyResult,authorize,prepare,execute,isBusy:id=>pending.has(id),PLAN_MS};

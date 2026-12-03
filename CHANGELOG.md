@@ -2,6 +2,28 @@
 
 Semua perubahan penting FAKE.NET Billing dicatat di file ini.
 
+## [4.8.3] - 2026-12-03
+
+### Improved
+
+- Menggabungkan otomasi VLAN 100 dan ACS untuk Huawei/FiberHome menjadi satu ceklis, default nonaktif. Berlaku untuk registrasi ONU baru setelah aktivasi; ONU existing dan pengiriman URL ACS terpisah tetap dipertahankan.
+- Menambahkan pilihan batch Reboot/Hapus pada daftar dan pencarian lintas OLT. Maksimal 32 ONU diproses berurutan, dengan pemeriksaan SN/posisi, konfirmasi, proteksi reboot dan alur hapus OLT ke ACS yang sama seperti aksi satuan. Hasil yang belum pasti tidak diulang otomatis.
+- Membuka konfigurasi ONU untuk staf teknisi sesuai NAS, tanpa membuka pengelolaan global PON, penambahan OLT atau reboot seluruh OLT. Nama ONU ZTE diperbarui melalui kolom nama asli tanpa menimpa description teknis.
+- Menggabungkan permintaan daftar GenieACS yang sama dengan cache terpisah per pengguna dan NAS. Antrean permintaan dibatasi dan dibersihkan setelah selesai atau gagal, tanpa menambah polling perangkat.
+
+### Fixed
+
+- Mempertahankan nama ONU yang sudah terverifikasi saat metadata SNMP tidak tersedia, tanpa meminjam nama dari identitas/posisi lain atau menyegarkan umur data redaman.
+- Memisahkan alamat WAN manajemen dari PPPoE, melengkapi tabel WAN generik pada paket UI ACS, dan mempertahankan parameter vendor serta definisi kustom saat instalasi/pembaruan.
+- Memperbaiki hitungan pemakaian profil tertaut dan dukungan identitas router persis pada migrasi yang secara khusus mengaktifkannya. Penahanan tagihan/pembayaran migrasi mengikuti pengaturan tiap instalasi, tidak diaktifkan otomatis pada server lain.
+- Nilai redaman yang belum terbaca tidak lagi dihitung sebagai nol dBm atau dimasukkan ke rata-rata.
+
+### Security And Maintenance
+
+- Menolak kunci objek berbahaya saat menggabungkan respons ACS dan membatasi kedalaman serta ukuran respons. Pengukuran dan parameter modem yang valid tetap dipertahankan.
+- Memeriksa ulang sesi, izin, koneksi ACS dan kewenangan NAS sebelum tugas modem dikirim. Daftar, antrean aktivasi, form perangkat dan jumlah client mengikuti batas NAS pengguna; cache client terpisah menurut kredensial ACS.
+- Membersihkan helper dan variabel yang tidak terpakai. Tidak ada dependensi aplikasi, migrasi database, perubahan kredensial, atau penyalinan konfigurasi ACS antar server.
+
 ## [4.8.2] - 2026-12-01
 
 ### Improved

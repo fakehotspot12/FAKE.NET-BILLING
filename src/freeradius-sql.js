@@ -45,8 +45,8 @@ function ensureState(data) {
   return data.radiusSyncState;
 }
 
-function unique(values = []) {
-  return [...new Set(values.map((value) => String(value || '').trim()).filter(Boolean))];
+function unique(values = [], preserve = false) {
+  return [...new Set(values.map((value) => preserve ? String(value ?? '') : String(value || '').trim()).filter(value=>value.trim()))];
 }
 
 function rowCounts(rows = {}) {
@@ -163,7 +163,7 @@ function managedKeys(rows = {}) {
       ...(rows.radcheck || []).map((row) => row.username),
       ...(rows.radreply || []).map((row) => row.username),
       ...(rows.radusergroup || []).map((row) => row.username)
-    ]),
+    ], true),
     groupnames: unique([
       ...(rows.radusergroup || []).map((row) => row.groupname),
       ...(rows.radgroupcheck || []).map((row) => row.groupname),
@@ -176,7 +176,7 @@ function managedKeys(rows = {}) {
 
 function mergeManagedKeys(previous = {}, current = {}) {
   return {
-    usernames: unique([...(previous.usernames || []), ...(current.usernames || [])]),
+    usernames: unique([...(previous.usernames || []), ...(current.usernames || [])], true),
     groupnames: unique([...(previous.groupnames || []), ...(current.groupnames || [])]),
     nasnames: unique([...(previous.nasnames || []), ...(current.nasnames || [])])
   };
@@ -192,8 +192,8 @@ function sqlNumber(value, fallback = 0) {
   return Number.isFinite(number) ? String(Math.trunc(number)) : String(fallback);
 }
 
-function sqlList(values = []) {
-  const clean = unique(values);
+function sqlList(values = [], preserve = false) {
+  const clean = unique(values, preserve);
   return clean.length ? clean.map(sqlLiteral).join(', ') : '';
 }
 
@@ -236,7 +236,7 @@ function buildSql(rows, previousManaged = {}) {
   const currentManaged = managedKeys(safeRows);
   const deleteKeys = mergeManagedKeys(previousManaged, currentManaged);
   const statements = ['BEGIN;'];
-  const usernameList = sqlList(deleteKeys.usernames);
+  const usernameList = sqlList(deleteKeys.usernames, true);
   const groupList = sqlList(deleteKeys.groupnames);
   const nasList = sqlList(deleteKeys.nasnames.filter(freeradius.isRadiusNasAddress));
   const nasLabels = managedNasLabels(safeRows);

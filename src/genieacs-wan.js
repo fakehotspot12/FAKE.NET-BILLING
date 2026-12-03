@@ -89,6 +89,34 @@ function hasXponWanPath(device = {}) {
     .some(([, connectionDevice]) => Boolean(connectionDevice['X_CT-COM_WANEponLinkConfig'])));
 }
 
+function compatibleWanBridgeReady(device = {}) {
+  return numericEntries(device.InternetGatewayDevice?.WANDevice).some(([, w]) => numericEntries(w.WANConnectionDevice).some(([, c]) =>
+    ['WANPPPConnection', 'WANIPConnection'].some(kind => numericEntries(c[kind]).some(([, n]) => {
+      const vlan = wanVlan(n, c);
+      const supported = cleanText(rawValue(n.PossibleConnectionTypes));
+      return vlan !== null && !PROTECTED_WAN_VLANS.has(vlan)
+        && (!supported || /(?:^|,)\s*(?:IP|PPPoE)_Bridged\s*(?:,|$)/i.test(supported))
+        && n.ConnectionType?._writable === true
+        && n['X_CT-COM_ServiceList']?._writable === true
+        && n['X_CT-COM_LanInterface']?._writable === true
+        && ['X_CT-COM_WANEponLinkConfig', 'X_CT-COM_WANGponLinkConfig'].some(key => c[key]?.VLANIDMark?._writable === true);
+    }))));
+}
+
+function ctcomLinkObject(device = {}, connectionPath = '') {
+  const keys = ['X_CT-COM_WANEponLinkConfig', 'X_CT-COM_WANGponLinkConfig'];
+  const target = connectionPath.split('.').filter(Boolean).reduce((n, key) => n?.[key], device);
+  const local = keys.filter(key => target?.[key]);
+  if (local.length === 1) return local[0];
+  if (local.length > 1) throw new Error('Jalur VLAN GPON/EPON pada WAN ini belum pasti; periksa ulang modem');
+  const found = new Set();
+  for (const [, w] of numericEntries(device.InternetGatewayDevice?.WANDevice)) for (const [, c] of numericEntries(w.WANConnectionDevice)) {
+    for (const key of keys) if (c[key]) found.add(key);
+  }
+  if (found.size !== 1) throw new Error('Jalur VLAN GPON/EPON belum terbaca pasti; periksa ulang modem');
+  return [...found][0];
+}
+
 function wanFamilyHints(device = {}) {
   const hints = new Set();
   const wanRoot = device?.InternetGatewayDevice?.WANDevice;
@@ -116,10 +144,19 @@ function detectWanVendor(device = {}) {
   if (text.includes('fiberhome') || text.includes('fiber home') || text.includes('fhtt') || text.includes('000ac2')) {
     return { id: 'fiberhome', label: 'FiberHome', bridgeSupported: true, wanWriteSupported: true };
   }
-  if ((text.includes('zte') || text.includes('ztge')) && (hasXponWanPath(device) || text.includes('xpon') || text.includes('epon'))) {
-    return { id: 'zte-xpon', label: 'ZTE XPON', bridgeSupported: /\bf663\w*\b/i.test(text), wanWriteSupported: true };
+  const hints = wanFamilyHints(device);
+  const nativeZte = hints.has('zte') || Boolean(device.InternetGatewayDevice?.['X_ZTE-COM_PortBinding']);
+  // ProductClass and GPON serials are also reused by compatible firmware.
+  // Classify the writable WAN protocol, not the authenticity of its casing.
+  const primaryIdentity = [device._deviceId?._Manufacturer, device._deviceId?._ProductClass].filter(Boolean).join(' ');
+  const primaryZte = /\b(?:zte|ztge)\b|\bf\d{3}\w*\b/i.test(primaryIdentity);
+  const huaweiIdentity = !primaryZte && (text.includes('huawei') || text.includes('00259e') || /\b(?:hg|eg|hs)\d+/i.test(text));
+  if (huaweiIdentity) return { id: 'huawei', label: 'Huawei', bridgeSupported: true, wanWriteSupported: true };
+  const compatibleCtcom = hints.has('ctcom') && !nativeZte && !hints.has('huawei') && !hints.has('fiberhome') && !huaweiIdentity;
+  if (compatibleCtcom || (text.includes('zte') || text.includes('ztge')) && (hasXponWanPath(device) || text.includes('xpon') || text.includes('epon')) && !nativeZte) {
+    return { id: 'zte-xpon', label: 'XPON CT-COM', bridgeSupported: compatibleWanBridgeReady(device), wanWriteSupported: true };
   }
-  if ((text.includes('zte') || text.includes('zteg')) && /\bf(?:670l?|679l)\b/i.test(text)) {
+  if ((nativeZte || text.includes('zte') || text.includes('ztge')) && /\bf(?:670l?|679l)\b/i.test(text)) {
     const tableRows = numericEntries(device.InternetGatewayDevice?.['X_ZTE-COM_PortBinding']);
     const portBindingRows = tableRows
       .filter(([, row]) => row.LANInterface?._writable === true && row.WANInterface?._writable === true
@@ -138,16 +175,12 @@ function detectWanVendor(device = {}) {
       wanWriteNote: ready ? '' : 'ZTE F67x memakai tabel PortBinding LANInterface/WANInterface yang harus dibaca dari modem sebelum Set WAN.'
     };
   }
-  if (text.includes('zte') || text.includes('zteg') || /\bf(609|660|670)\b/i.test(text)) {
+  if (text.includes('zte') || text.includes('ztge') || /\bf(?:609|660|670l?|679l)\b/i.test(text)) {
     return { id: 'zte', label: 'ZTE', bridgeSupported: !/\bf(?:609|660|670l?|679l)\b/i.test(text), wanWriteSupported: true };
   }
-  if (text.includes('huawei') || text.includes('00259e') || /\b(?:hg|eg|hs)\d+/i.test(text)) {
-    return { id: 'huawei', label: 'Huawei', bridgeSupported: true, wanWriteSupported: true };
-  }
-  const hints = wanFamilyHints(device);
   if (hints.has('huawei')) return { id: 'huawei', label: 'Huawei compatible', bridgeSupported: true, wanWriteSupported: true };
   if (hints.has('fiberhome')) return { id: 'fiberhome', label: 'FiberHome compatible', bridgeSupported: true, wanWriteSupported: true };
-  if (hints.has('ctcom')) return { id: 'zte-xpon', label: 'XPON CT-COM', bridgeSupported: false, wanWriteSupported: true };
+  if (hints.has('ctcom')) return { id: 'zte-xpon', label: 'XPON CT-COM', bridgeSupported: compatibleWanBridgeReady(device), wanWriteSupported: true };
   if (hints.has('cmcc') || hints.has('gc') || hints.has('zte')) {
     return { id: 'zte', label: 'XPON compatible', bridgeSupported: true, wanWriteSupported: true };
   }
@@ -599,6 +632,24 @@ function vendorParameterNames(vendor = {}, mode = 'pppoe') {
   };
 }
 
+function zteVlanEnableValue(device = {}, basePath = '') {
+  const key = 'X_ZTE-COM_VLANEnable';
+  const node = basePath.split('.').reduce((n, part) => n?.[part], device)?.[key];
+  let type = cleanText(node?._type);
+  if (!type) {
+    const types = new Set();
+    for (const [, w] of numericEntries(device.InternetGatewayDevice?.WANDevice)) for (const [, c] of numericEntries(w.WANConnectionDevice)) {
+      for (const kind of ['WANPPPConnection', 'WANIPConnection']) for (const [, n] of numericEntries(c[kind])) {
+        if (n[key]?._type) types.add(cleanText(n[key]._type));
+      }
+    }
+    if (types.size > 1) throw new Error('Tipe tagging VLAN WAN belum pasti; baca ulang parameter WAN modem');
+    type = [...types][0] || 'xsd:unsignedInt';
+  }
+  if (!['xsd:boolean', 'xsd:unsignedInt', 'xsd:int'].includes(type)) throw new Error('Tipe tagging VLAN modem belum didukung: ' + type);
+  return [`${basePath}.${key}`, type === 'xsd:boolean' ? true : 1, type];
+}
+
 function connectionParameterValues(plan = {}) {
   const { vendor, mode, vlan, username, password, basePath, connectionBasePath } = plan;
   const params = vendorParameterNames(vendor, mode);
@@ -612,9 +663,11 @@ function connectionParameterValues(plan = {}) {
     [`${basePath}.${params.serviceList}`, params.serviceValue, 'xsd:string']
   ];
   if (params.vlan) values.push([`${basePath}.${params.vlan}`, vlan, 'xsd:unsignedInt']);
-  if (params.vlanEnable) values.push([`${basePath}.${params.vlanEnable}`, true, 'xsd:boolean']);
+  if (params.vlanEnable) values.push(params.vlanEnable === 'X_ZTE-COM_VLANEnable'
+    ? zteVlanEnableValue(plan.device, basePath)
+    : [`${basePath}.${params.vlanEnable}`, true, 'xsd:boolean']);
   if ((vendor.parameterFamily || vendor.id) === 'zte-xpon' || (vendor.parameterFamily || vendor.id) === 'ctcom') {
-    values.push([`${connectionBasePath}.X_CT-COM_WANEponLinkConfig.VLANIDMark`, vlan, 'xsd:unsignedInt']);
+    values.push([`${connectionBasePath}.${ctcomLinkObject(plan.device, connectionBasePath)}.VLANIDMark`, vlan, 'xsd:unsignedInt']);
   }
   if (mode === 'pppoe') {
     values.push(

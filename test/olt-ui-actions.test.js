@@ -8,6 +8,12 @@ test('OLT formatters are reused and timezone changes never reuse another zones d
  for(let i=0;i<100;i++){assert.equal(ui.count(12000),'12.000');ui.time(stamp);ui.resourceSummary({id:'o1',resources:{cpuPercent:25,ramPercent:40}});}
  assert.equal(dates,1);assert.equal(numbers,3);const first=ui.time(stamp);ui.zone('Asia/Jakarta');assert.notEqual(ui.time(stamp),first);assert.equal(dates,2);ui.zone('Asia/Makassar');assert.equal(ui.time(stamp),first);assert.equal(dates,2);ui.time(stamp,true);assert.equal(dates,3);
 });
+test('native event dates are distinguished from observed polling and expired reboot notices disappear without polling',()=>{
+ const elements=[],sandbox={window:{},document:{getElementById:()=>({querySelectorAll:()=>elements})},setTimeout,clearTimeout,URLSearchParams,Date,Intl};
+ vm.runInNewContext(source.replace('window.FakenetOltUI={render};','window.FakenetOltUI={lastActive,rebootNotice,expireRebootNotices,setup:()=>{context={timeZone:"Asia/Makassar",escapeHtml:String,isCurrent:()=>true};}};'),sandbox);const ui=sandbox.window.FakenetOltUI;ui.setup();
+ const row={status:'online',lastOnlineAt:'2026-12-02T15:46:00Z'};assert(ui.lastActive(row).includes('Terpantau online'));assert(ui.lastActive({...row,activity:{lastUpAt:'2026-12-02T15:41:32Z'}}).includes('Aktif sejak'));assert(!ui.lastActive({...row,activity:{lastUpAt:'2026-12-02T15:41:32Z'}}).includes('23.46'));
+ assert.equal(ui.rebootNotice({plannedRebootUntil:new Date(Date.now()-1).toISOString()}),'');let removed=false;elements.push({dataset:{rebootUntil:new Date(Date.now()-1).toISOString()},remove:()=>{removed=true;}});ui.expireRebootNotices();assert(removed);
+});
 test('OLT labels distinguish management setup from a real TR069 or WAN deletion result',()=>{
  const acs=fs.readFileSync(path.join(root,'public/olt-acs.js'),'utf8'),wan=fs.readFileSync(path.join(root,'public/olt-onu-settings.js'),'utf8');
  assert(acs.includes("operation==='management'?'Memeriksa VLAN 100 dan IP Host..."));
@@ -16,7 +22,7 @@ test('OLT labels distinguish management setup from a real TR069 or WAN deletion 
  assert(!source.includes('const profileButton='));assert(source.includes('Tiket LOS otomatis + WhatsApp petugas'));
 });
 function fixture(api=async()=>{throw Error('Connection unavailable');}){
- const notice={textContent:'',hidden:true},button={dataset:{oltAction:'reload'},disabled:false,isConnected:true},elements={oltRoot:{},oltNotice:notice},context={mode:'olt',isCurrent:()=>true,api,can:()=>true,escapeHtml:value=>String(value??''),user:{id:'admin',role:'admin'},app:{}},sandbox={window:{},document:{getElementById:id=>elements[id]},setTimeout,clearTimeout,URLSearchParams,Intl,Date};
+ const notice={textContent:'',hidden:true},button={dataset:{oltAction:'reload'},disabled:false,isConnected:true},elements={oltRoot:{},oltNotice:notice},context={mode:'olt',isCurrent:()=>true,api,can:()=>true,escapeHtml:value=>String(value??''),user:{id:'admin',role:'admin'},app:{}},sandbox={window:{FakenetOltBatch:require('../public/olt-batch')},document:{getElementById:id=>elements[id]},setTimeout,clearTimeout,URLSearchParams,Intl,Date};
  vm.runInNewContext(source.replace('window.FakenetOltUI={render};','window.FakenetOltUI={render,onClick,glyph,button,setup:ctx=>{context=ctx;payload={devices:[{id:"o1"}],tickets:[{id:"t1",status:"new"}]};latestDetails={onus:[{id:"t1",oltId:"o1",serialNumber:"HWTCAABBCCDD"}]};},switchContext:ctx=>{context=ctx;}};'),sandbox);
  const ui=sandbox.window.FakenetOltUI;ui.setup(context);const event={target:{closest:selector=>selector==='[data-olt-action]'?button:null}};return {ui,context,button,event,notice,elements};
 }

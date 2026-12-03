@@ -18,6 +18,7 @@ deploy/fakenet-billing.env
 deploy/genieacs/bootstrap.js
 deploy/genieacs/snapshot-config.js
 deploy/genieacs/ui-template.js
+deploy/genieacs/ui-reference.json
 deploy/genieacs/virtual-parameters/IPTR069.js
 deploy/genieacs/virtual-parameters/LANActiveClients.js
 deploy/genieacs/virtual-parameters/LANClients.js
@@ -122,6 +123,7 @@ public/olt-ticket.js
 public/olt-trash.svg
 public/olt.css
 public/olt.js
+public/olt-batch.js
 public/order-voucher.html
 public/payment-invoice.css
 public/payment-invoice.html
@@ -314,6 +316,7 @@ test/olt-zte-bridge.test.js
 test/olt-zte-catalogue.test.js
 test/olt-zte-inventory.test.js
 test/olt-zte-onu.test.js
+test/olt-batch.test.js
 test/olt-zte-login.test.js
 test/olt-zte-manual-registration.test.js
 test/olt-zte-management-cleanup.test.js
@@ -368,4 +371,13 @@ test/olt-onu-policy.test.js
 test/olt-automation-profiles.test.js
 test/helpers/olt-settings-fixture.js
 src/olt-zte-view.js
+src/olt-zte-requests.js
+test/olt-zte-requests.test.js
+src/olt-zte-recovery.js
+test/olt-zte-recovery.test.js
 src/olt-zte-huawei-iphost.js
+test/billing-migration-hold.test.js
+test/radius-router-identity.test.js
+test/radius-profile-usage.test.js
+src/olt-zte-new-management.js
+test/olt-zte-new-management.test.js

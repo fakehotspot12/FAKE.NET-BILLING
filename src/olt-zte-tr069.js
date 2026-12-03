@@ -22,8 +22,10 @@ function normalizePppoe(source){
 }
 function setting(input){
  if(input===undefined)return null;
- if(!input||typeof input!=='object'||Array.isArray(input)||typeof input.enabled!=='boolean'||input.managementEnabled!==undefined&&typeof input.managementEnabled!=='boolean'||input.huaweiManagementEnabled!==undefined&&typeof input.huaweiManagementEnabled!=='boolean'||Object.keys(input).some(key=>!['enabled','acsUrl','managementEnabled','huaweiManagementEnabled'].includes(key)))fail('Pengaturan TR069 tidak valid',400);
- const split={...(input.managementEnabled===undefined?{}:{managementEnabled:input.managementEnabled}),...(input.huaweiManagementEnabled===undefined?{}:{huaweiManagementEnabled:input.huaweiManagementEnabled})};
+ if(!input||typeof input!=='object'||Array.isArray(input)||typeof input.enabled!=='boolean'||['managementEnabled','huaweiManagementEnabled'].some(key=>input[key]!==undefined&&typeof input[key]!=='boolean')||Object.keys(input).some(key=>!['enabled','acsUrl','managementEnabled','huaweiManagementEnabled','newOnuManagementVendors'].includes(key)))fail('Pengaturan TR069 tidak valid',400);
+ const vendors=input.newOnuManagementVendors;
+ if(vendors!==undefined&&(!Array.isArray(vendors)||vendors.length>2||new Set(vendors).size!==vendors.length||vendors.some(value=>!['huawei','fiberhome'].includes(value))))fail('Pilih Huawei atau FiberHome untuk otomasi ONU baru',400);
+ const split={...Object.fromEntries(['managementEnabled','huaweiManagementEnabled'].filter(key=>input[key]!==undefined).map(key=>[key,input[key]])),...(vendors===undefined?{}:{newOnuManagementVendors:[...vendors].sort()})};
  const value=String(input.acsUrl||'').trim();if(!input.enabled&&!value)return{enabled:false,acsUrl:'',...split};
  let url;try{url=new URL(value);}catch{fail('URL ACS harus berupa HTTP atau HTTPS',400);}
  // These URLs become native CLI arguments, not server-side HTTP requests.
@@ -121,6 +123,22 @@ function inspect(result,value,last=false,options={}){
  if(!Number.isSafeInteger(capabilities.ipHosts)||capabilities.ipHosts<1||capabilities.ipHosts>127||!Number.isSafeInteger(capabilities.veips)||capabilities.veips<1||capabilities.veips>255)fail('Kemampuan IP Host/VEIP fisik ONU belum mendukung TR069 ini');
  return{unit,management,interfaceLines,hosts,capabilities};
 }
+function managementService(state,hostId){
+ const requested='VoIP_TR069',base={requested,cpeVerified:false,writes:[]};
+ if(!Number.isSafeInteger(hostId)||hostId<1||hostId>MANAGED_HOST_LIMIT)return{...base,nativeConfigured:false,reason:'Indeks IP Host manajemen belum terverifikasi.'};
+ const rows=state.management.filter(line=>new RegExp('^wan '+hostId+'(?: |$)').test(line)),expected=`wan ${hostId} service tr069 voip`;
+ if(rows.some(line=>!new RegExp('^wan '+hostId+' service (?:tr069 voip|voip tr069)$').test(line)))return{...base,nativeConfigured:false,reason:'Kebijakan WAN existing dipertahankan; layanan Internet tidak diubah.'};
+ if(state.management.some(line=>new RegExp('^(?:pppoe|wan-ip|ip-profile|ip-service-map) '+hostId+'(?: |$)').test(line)))return{...base,nativeConfigured:false,reason:'IP Host memakai layanan existing; kebijakan tidak ditimpa.'};
+ // Host 1 is the native management slot verified on this command family.
+ // Do not infer a different WAN index from a free IP Host number.
+ if(hostId!==1&&!rows.length)return{...base,nativeConfigured:false,reason:'Pemetaan layanan untuk IP Host ini belum terverifikasi.'};
+ return{...base,hostId,nativeConfigured:rows.length>0,writes:rows.length?[]:[expected]};
+}
+function serviceResult(state,policy){
+ if(!policy)return undefined;
+ const {writes,...value}=policy,expected=`wan ${policy.hostId} service tr069 voip`;
+ return{...value,nativeConfigured:Boolean(policy.hostId&&state.management.some(line=>line===expected||line===`wan ${policy.hostId} service voip tr069`)),cpeVerified:false};
+}
 function plan(state,input,options={}){
  const config=setting(input);if(!active(config))fail('VLAN100 atau TR069 belum diaktifkan pada preset PON');
  if(!managementEnabled(config)){const existing=existingTr069(state,config,options);return{config,...existing,reusesVlan:true,reusesService:true,existingOnly:true};}
@@ -158,11 +176,12 @@ function plan(state,input,options={}){
  const tr069=config.enabled?existingTr069(state,config,options):null,veipId=tr069?.veipId||service.veipId||1;
  if(tr069&&tr069.vlan!==100)fail('WAN TR069 existing ambigu; tidak membuat WAN ganda');
  if(hostId<1||hostId>state.capabilities.ipHosts||veipId<1||veipId>state.capabilities.veips)fail('Indeks manajemen melebihi kemampuan fisik ONU');
- const expected=[binding,`ip-host ${hostId} dhcp-enable enable ping-response enable traceroute-response enable`,`vlan-filter-mode iphost ${hostId} tag-filter vlan-filter untag-filter discard`,`vlan-filter iphost ${hostId} pri 0 vlan 100`,...(tr069?[tr069.after]:[])];
+ const servicePolicy=managementService(state,hostId);
+ const expected=[binding,`ip-host ${hostId} dhcp-enable enable ping-response enable traceroute-response enable`,`vlan-filter-mode iphost ${hostId} tag-filter vlan-filter untag-filter discard`,`vlan-filter iphost ${hostId} pri 0 vlan 100`,...(tr069?[tr069.after]:[]),...servicePolicy.writes];
  // Existing declarations are reused verbatim; conflicting policies are held.
  const writes=expected.filter(line=>!state.management.includes(line));
  for(const line of own)if(!expected.includes(line))fail('Kebijakan IP Host existing berbeda; tidak ditimpa');
- return{config,hostId,veipId,gemId:service.gem,servicePortId:service.id,reusesVlan:true,reusesService:true,writes,...(tr069?.before&&tr069.before!==tr069.after?{tr069Before:tr069.before}:{})};
+ return{config,hostId,veipId,gemId:service.gem,servicePortId:service.id,reusesVlan:true,reusesService:true,writes,servicePolicy,...(tr069?.before&&tr069.before!==tr069.after?{tr069Before:tr069.before}:{})};
 }
 function proof(state){return hash({serialNumber:state.unit.serialNumber,type:state.unit.type,management:state.management,interfaceLines:state.interfaceLines,capabilities:state.capabilities,hosts:state.hosts.map(({ip,...row})=>row)});}
 function writeCommands(spec){const reads=commands(spec.value);return[...reads,'configure terminal','pon-onu-mng gpon-onu_'+spec.value.address,...spec.tr069Plan.writes,'end',...reads.slice(2)];}
@@ -179,7 +198,7 @@ function verifyResult(result,spec){
  if(removed.some(line=>line!==replaced)||additions.some(line=>!expected.writes.includes(line))||expected.writes.some(line=>!actual.management.includes(line)))fail('Konfigurasi TR069 belum terbaca sesuai rencana');
  if(expected.existingOnly){if(hash(actual.hosts)!==hash(spec.tr069State.hosts))fail('IP Host existing berubah saat pengaturan TR069');return{configured:true,enabled:true,vlan:expected.vlan,existingOnly:true,veipId:expected.veipId,acsVerified:false};}
  const host=actual.hosts.find(row=>row.id===expected.hostId);if(host.dhcp!=='enable'||actual.hosts.some(row=>row.id!==expected.hostId&&hash(row)!==hash(spec.tr069State.hosts.find(before=>before.id===row.id))))fail('DHCP IP Host belum sesuai');
- return{configured:true,hostId:host.id,veipId:expected.veipId,vlan:100,gemId:expected.gemId,reusedVlan:true,reusedService:true,dhcpAddress:host.ip==='0.0.0.0'?null:host.ip,acsVerified:false};
+ return{configured:true,hostId:host.id,veipId:expected.veipId,vlan:100,gemId:expected.gemId,reusedVlan:true,reusedService:true,dhcpAddress:host.ip==='0.0.0.0'?null:host.ip,acsVerified:false,servicePolicy:serviceResult(actual,expected.servicePolicy)};
 }
 function verifyStep(outputs,grant,index,prompt){
  const start=grant.commands.indexOf('configure terminal');
@@ -189,4 +208,4 @@ function verifyStep(outputs,grant,index,prompt){
  if(index>=grant.mutationStart&&index<grant.mutationEnd&&/%Code|(?:^|\n)\s*%|\b(?:invalid|error|failed|failure)\b/i.test(outputs.at(-1)?.stdout||''))fail('OLT menolak konfigurasi TR069');
  if(index===grant.commands.length-1){verifyResult({outputs},grant);grant.verified=true;}
 }
-module.exports={setting,managementEnabled,active,existingTr069,serviceRoute,commands,inspect,plan,proof,writeCommands,authorize,verifyStep,verifyResult,hostRows,MANAGED_HOST_LIMIT,pppoeConfig,pppoeLine,normalizePppoe,lines,managementLines};
+module.exports={setting,managementEnabled,active,existingTr069,serviceRoute,managementService,serviceResult,commands,inspect,plan,proof,writeCommands,authorize,verifyStep,verifyResult,hostRows,MANAGED_HOST_LIMIT,pppoeConfig,pppoeLine,normalizePppoe,lines,managementLines};

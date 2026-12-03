@@ -63,7 +63,10 @@ async function interruptedAutomatic(){
  const f=seeded();await pnp.read(f.data,f.device,f.actor,key,f.options);pnp.savePreset(f.data,f.device,f.actor,{ponKey:key,vlanMode:'selected',vlans:[100,101,102],bandwidthMode:'auto60',onuType:'',presetRevision:''});
  const plan=await registration.prepare(f.data,f.device,f.actor,{kind:'automation',ponKey:key,enabled:true},f.options);registration.activate(f.data,f.device,f.actor,{...confirmation(f,plan),confirmTarget:key});let failed=false;
  const options={...f.options,transportOptions:{transports:{commands:async input=>{f.commands.push(...input.commands);if(!failed&&f.model.registered&&!input.commands.includes('configure terminal')&&input.commands.some(command=>command.startsWith('show gpon remote-onu capability '))){failed=true;throw Object.assign(Error('Batas waktu antrean OLT tercapai'),{status:429});}return response(input.commands,f.model);}}}};
- const held=await registration.processJob(f.data,f.device,f.actor,key,f.model.onu.serialNumber,{...options,automatic:true});assert.equal(held.status,'held');assert.equal(f.model.registered,true);assert.equal(f.model.onu.services.length,0);return{...f,options,held};
+ // Recovery retries are covered separately; this fixture exercises manual continuation after exhaustion.
+ const recovery=require('../src/olt-zte-recovery'),schedule=recovery.schedule;let held;
+ try{recovery.schedule=()=>null;held=await registration.processJob(f.data,f.device,f.actor,key,f.model.onu.serialNumber,{...options,automatic:true});}finally{recovery.schedule=schedule;}
+ assert.equal(held.status,'held');assert.equal(f.model.registered,true);assert.equal(f.model.onu.services.length,0);return{...f,options,held};
 }
 test('a registered automatic ONU held by a read timeout can resume VLANs without disabling automation or registering its SN again',async()=>{
  const f=await interruptedAutomatic(),before=JSON.stringify({presets:f.device.onuPnpPresets,automation:f.device.onuRegistration}),plan=await registration.prepare(f.data,f.device,f.actor,{kind:'resume',ponKey:key,serialNumber:f.model.onu.serialNumber},f.options);

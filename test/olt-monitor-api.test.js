@@ -6,8 +6,31 @@ const auth=require('../src/auth'),storeModule=require('../src/store');let fixtur
 const serverPath=require.resolve('../src/server'),serverModule=new Module(serverPath,module);serverModule.filename=serverPath;serverModule.paths=Module._nodeModulePaths(path.dirname(serverPath));
 const nativeRequire=serverModule.require.bind(serverModule);
 serverModule.require=name=>name==='./store'?{...storeModule,loadStore:async()=>fixture,peekStore:()=>fixture,saveStore:async(data,options)=>{fixture=data;saves++;lastSaveOptions=options;return data;}}:nativeRequire(name);
-serverModule._compile(fs.readFileSync(serverPath,'utf8')+'\nmodule.exports.__test.oltApi=handleApi;module.exports.__test.createWifiKuSession=createWifiKuSession;module.exports.__test.syncOltLosTickets=syncOltLosTickets;module.exports.__test.oltQueueJob=processWaGatewayQueueJob;module.exports.__test.stubOltTransport=(deliver,wait=async()=>{})=>{const savedDeliver=deliverWaMessage,savedWait=waitForWaGatewayDeliverySlot;deliverWaMessage=deliver;waitForWaGatewayDeliverySlot=wait;return()=>{deliverWaMessage=savedDeliver;waitForWaGatewayDeliverySlot=savedWait;};};',serverPath);
+serverModule._compile(fs.readFileSync(serverPath,'utf8')+'\nmodule.exports.__test.persistOltRegistration=persistOltRegistration;module.exports.__test.oltApi=handleApi;module.exports.__test.createWifiKuSession=createWifiKuSession;module.exports.__test.syncOltLosTickets=syncOltLosTickets;module.exports.__test.oltQueueJob=processWaGatewayQueueJob;module.exports.__test.stubOltTransport=(deliver,wait=async()=>{})=>{const savedDeliver=deliverWaMessage,savedWait=waitForWaGatewayDeliverySlot;deliverWaMessage=deliver;waitForWaGatewayDeliverySlot=wait;return()=>{deliverWaMessage=savedDeliver;waitForWaGatewayDeliverySlot=savedWait;};};',serverPath);
 const handle=serverModule.exports.__test.oltApi,sessions=new Map();
+test('only terminal diagnostics may close an exact saved recovery after role/preset changes; no stale configuration is persisted',async()=>{
+ reset();const reg=require('../src/olt-zte-registration'),device=require('../src/olt-monitor').validateDevice(fixture,{name:'Recovery Unit',vendor:'zte',host:'192.0.2.50',community:'unit',cliEnabled:true,cliUsername:'unit',cliPassword:'unit',nasId:'nas-a'});fixture.oltDevices=[device];
+ const original={id:'saved-recovery',actorId:'admin',serialNumber:'HWTCAABBCCDD',ponKey:'1/1/13',address:'1/1/13:1',status:'retrying',automatic:true,presetRevision:'old',catalogueRevision:'old',value:{address:'1/1/13:1',vlans:[100,101]},recovery:{pending:true,attempt:2,firstAt:Date.now(),nextAt:Date.now()}};reg.record(device,original);fixture.users.find(row=>row.id==='admin').role='finance';
+ const persist=serverModule.exports.__test.persistOltRegistration,unsafe={...original,status:'configuring'};await assert.rejects(persist(device,unsafe),/Izin/);assert.equal(saves,0);
+ await assert.rejects(persist(device,{...original,id:'forged',status:'held'}),/Izin/);assert.equal(saves,0);
+ await persist(device,{...original,status:'held',message:'Izin atau profil berubah',value:{address:'1/1/13:99',vlans:[999]},recovery:{...original.recovery,pending:false}});
+ const saved=reg.jobs(fixture.oltDevices.find(row=>row.id===device.id)).at(-1);assert.equal(saved.status,'held');assert.equal(saved.recovery.pending,false);assert.deepEqual(saved.value,original.value);assert.equal(saved.address,original.address);assert.equal(fixture.activity[0].meta.userId,'admin');assert.equal(saves,1);reset();
+});
+test('queued ONU API acknowledges while the terminal is open, scopes receipts and rechecks permission before work',async()=>{
+ reset();const bridge=require('../src/olt-zte-bridge'),terminal=require('../src/olt-terminal'),original={read:bridge.read,isOpen:terminal.isOpen};let busy=true,reads=0;
+ const device=require('../src/olt-monitor').validateDevice(fixture,{name:'Multiuser Unit',vendor:'zte',host:'192.0.2.49',community:'unit',cliEnabled:true,cliUsername:'unit',cliPassword:'unit',nasId:'nas-a'});fixture.oltDevices=[device];
+ terminal.isOpen=id=>id===device.id&&busy;bridge.read=async()=>{reads++;return{target:{serialNumber:'HWTCAABBCCDD'},readOnly:false,ports:[]};};
+ const endpoint='/'+device.id+'/bridge',input={action:'read',queued:true,requestId:require('node:crypto').randomUUID(),serialNumber:'HWTCAABBCCDD',address:'1/1/13:1'};
+ try{
+  assert.equal((await request('admin','POST',endpoint,input,false)).status,419);assert.equal(reads,0);
+  const receipt=await request('admin','POST',endpoint,input);assert.equal(receipt.status,202);assert.equal(receipt.body.queuedRequest.state,'queued');assert.equal(reads,0);
+  const resultPath='/'+device.id+'/requests/'+receipt.body.queuedRequest.id;assert.equal((await request('secretary','GET',resultPath)).status,410);assert.equal((await request('admin','GET',resultPath)).status,200);
+  fixture.users.find(row=>row.id==='admin').active=false;busy=false;
+  const q=require('../src/olt-zte-requests'),owner={actorId:'admin',oltId:device.id,session:auth.sessionFingerprint(sessions.get('admin'))};let result;
+  for(let i=0;i<100;i++){result=q.get(receipt.body.queuedRequest.id,owner);if(result.state==='failed')break;await new Promise(resolve=>setTimeout(resolve,10));}
+  assert.equal(result.state,'failed');assert.equal(result.status,401);assert.equal(reads,0);assert.equal((await request('admin','GET',resultPath)).status,401);assert.equal(saves,0);
+ }finally{bridge.read=original.read;terminal.isOpen=original.isOpen;sessions.delete('admin');reset();}
+});
 function reset(){fixture=storeModule.createDefaultStore();fixture.users=auth.publicRoles().map(({value})=>({id:value,username:value,name:'Unit '+value,role:value,active:true}));fixture.monitoringTargets=[{id:'nas-a',name:'NAS-A',host:'192.0.2.10'},{id:'nas-b',name:'NAS-B',host:'192.0.2.11'}];saves=0;}
 async function request(role,method='GET',suffix='',body={},validCsrf=true,handler=handle,beforeBody){
  if(role&&!sessions.has(role))sessions.set(role,auth.createSession(fixture.users.find(row=>row.id===role||row.role===role)));
@@ -16,6 +39,26 @@ async function request(role,method='GET',suffix='',body={},validCsrf=true,handle
  const res=apiResponse();await handler(req,res,new URL(uri,'http://localhost:8891'));return res;
 }
 function apiResponse(){return{writeHead(status,headers={}){this.status=status;this.headers=headers;},end(data){this.body=Buffer.isBuffer(data)?data:JSON.parse(data);}};}
+test('GenieACS NAS locks protect lists, counters, pending ONTs and single-device forms without leaking other NAS',async()=>{
+ reset();fixture.settings.genieAcs={enabled:true,baseUrl:'http://192.0.2.241:7557'};const genie=require('../src/genieacs'),original={listDevices:genie.listDevices,recentPendingDevices:genie.recentPendingDevices,getDevice:genie.getDevice,getWifiConfiguration:genie.getWifiConfiguration,getClientCounts:genie.getClientCounts};
+ const tech=fixture.users.find(row=>row.role==='technician');tech.lockedNasIds=['nas-a'];let detailReads=0,listOptions;
+ const rows=[{id:'dev-a',tags:['NAS-A'],serialNumber:'HWTC11223344',online:true,rxPowerValue:-21},{id:'dev-b',tags:['NAS-B'],serialNumber:'HWTC55667788',online:false,rxPowerValue:-29}];
+ genie.listDevices=async(settings,options)=>{listOptions=options;return{rows,summary:{total:99,redamanAverage:-90},pagination:{total:99}};};genie.recentPendingDevices=async()=>({devices:rows,summary:{total:99,scanned:99},checkedAt:new Date().toISOString()});genie.getDevice=async(settings,id)=>rows.find(row=>row.id===id);genie.getWifiConfiguration=async()=>{detailReads++;return{ok:true};};genie.getClientCounts=async(settings,ids,options)=>{const allowed=[];for(const row of rows)if(ids.includes(row.id)&&(!options.authorizeDevice||await options.authorizeDevice(row)))allowed.push({id:row.id,total:1});return allowed;};
+ try{
+  const list=await request('technician','GET','/api/genieacs/devices?search=security-scope');assert.equal(list.status,200);assert.equal(listOptions.sourcePagination,false);assert.equal(listOptions.identityRead,true);assert.deepEqual(list.body.rows.map(row=>row.id),['dev-a']);assert.equal(list.body.summary.total,1);assert.equal(list.body.summary.redamanAverage,-21);assert(!JSON.stringify(list.body).includes('dev-b'));assert(!JSON.stringify(list.body).includes('NAS-B'));
+  const pending=await request('technician','GET','/api/genieacs/devices/recent-pending?limit=20');assert.equal(pending.status,200);assert.deepEqual(pending.body.devices.map(row=>row.id),['dev-a']);assert.equal(pending.body.summary.scanned,1);
+  assert.equal((await request('technician','GET','/api/genieacs/devices/dev-b/wifi-options')).status,403);assert.equal(detailReads,0);assert.equal((await request('technician','GET','/api/genieacs/devices/dev-a/wifi-options')).status,200);assert.equal(detailReads,1);
+  const counts=await request('technician','POST','/api/genieacs/devices/client-counts',{ids:['dev-a','dev-b']});assert.equal(counts.status,200);assert.deepEqual(counts.body.counts.map(row=>row.id),['dev-a']);assert.equal(saves,0);
+ }finally{Object.assign(genie,original);}
+});
+test('GenieACS write guard stops revoked sessions, changed roles and changed ACS connections before native HTTP',async()=>{
+ const genie=require('../src/genieacs'),old=genie.setWifiSsid,savedFetch=global.fetch;let writes=0;
+ try{for(const kind of['role','inactive','connection']){
+  reset();fixture.settings.genieAcs={enabled:true,baseUrl:'http://192.0.2.240:7557'};
+  global.fetch=async()=>{writes++;return new Response('{}');};genie.setWifiSsid=async settings=>{const cfg=genie.normalizeSettings(settings);if(kind==='role')fixture.users.find(row=>row.id==='technician').role='finance';if(kind==='inactive')fixture.users.find(row=>row.id==='technician').active=false;if(kind==='connection')fixture.settings.genieAcs.baseUrl='http://192.0.2.239:7557';return genie._internal.requestJson(cfg,'/devices/dev-a/tasks',{method:'POST',body:{name:'setParameterValues'}});};
+  const response=await request('technician','POST','/api/genieacs/devices/dev-a/wifi-ssid',{ssid:'Unit WiFi'});assert.equal(response.status,kind==='role'?403:kind==='inactive'?401:409,JSON.stringify(response.body));assert.equal(writes,0);if(kind==='inactive')sessions.delete('technician');
+ }}finally{genie.setWifiSsid=old;global.fetch=savedFetch;reset();}
+});
 test('OLT catalogue is cache-only on GET and preserves CSRF, current role/NAS, bounded payloads and billing data',async()=>{
  reset();const catalogue=require('../src/olt-zte-catalogue'),original={view:catalogue.view,read:catalogue.read,save:catalogue.save},device=require('../src/olt-monitor').validateDevice(fixture,{name:'Catalogue Unit',vendor:'zte',host:'192.0.2.44',community:'unit',cliEnabled:true,cliUsername:'unit',cliPassword:'unit',nasId:'nas-a'});fixture.oltDevices=[device];let reads=0,writes=0;
  catalogue.view=()=>({counts:{vlans:4,models:2},profiles:[],models:[],vlans:[]});catalogue.read=async()=>{reads++;};catalogue.save=(data,current,actor,input)=>{writes++;current.provisioningCatalogue={revision:'unit',vlans:[]};return{item:{id:input.id}};};
@@ -60,8 +103,9 @@ test('bridge API preserves role/NAS/CSRF, private configuration boundaries and d
  reset();const bridge=require('../src/olt-zte-bridge'),original={read:bridge.read,prepare:bridge.prepare,execute:bridge.execute},device=require('../src/olt-monitor').validateDevice(fixture,{name:'Bridge Unit',vendor:'zte',host:'192.0.2.45',community:'unit',cliEnabled:true,cliUsername:'unit',cliPassword:'unit',nasId:'nas-a'});fixture.oltDevices=[device];let reads=0,writes=0;
  bridge.read=async()=>{reads++;return{model:'HG-UNIT',ports:[]};};bridge.prepare=async()=>{reads++;return{token:'unit'};};bridge.execute=async(data,target,actor,input,options)=>{const value={target:{address:'1/1/13:1',serialNumber:'HWTCAABBCCDD'},port:'eth_0/4',mode:'trunk',vlans:[101],previous:{mode:''}};await options.beforeSend(value);writes++;const result={verified:true,submitted:true,message:'Unit bridge result'};await options.afterSend(result,value);return result;};
  try{const endpoint='/'+device.id+'/bridge',before={customers:structuredClone(fixture.customers),payments:structuredClone(fixture.payments),invoices:structuredClone(fixture.invoices)};
- assert.equal((await request('','POST',endpoint,{action:'read'})).status,419);for(const role of['owner','technician','noc','finance','collector','reseller_voucher'])assert.equal((await request(role,'POST',endpoint,{action:'read'})).status,403);
+ assert.equal((await request('','POST',endpoint,{action:'read'})).status,419);for(const role of['finance','collector','reseller_voucher'])assert.equal((await request(role,'POST',endpoint,{action:'read'})).status,403);
  assert.equal((await request('admin','POST',endpoint,{action:'read'},false)).status,419);assert.equal(reads,0);assert.equal((await request('admin','POST',endpoint,{action:'read',padding:'a'.repeat(5000)})).status,400);
+ for(const role of['owner','technician','noc'])assert.equal((await request(role,'POST',endpoint,{action:'read'})).status,200);
  const head=fixture.users.find(row=>row.role==='technician');head.position='Kepala Teknisi';head.lockedNasIds=['nas-b'];assert.equal((await request('technician','POST',endpoint,{action:'read'})).status,404);head.lockedNasIds=['nas-a'];assert.equal((await request('technician','POST',endpoint,{action:'read'})).status,200);
  assert.equal((await request('secretary','POST',endpoint,{action:'prepare'})).status,200);assert.equal((await request('admin','POST',endpoint,{action:'apply'})).status,200);assert.equal(writes,1);assert(fixture.activity.some(row=>row.meta?.action==='olt-bridge-request'));assert(fixture.activity.some(row=>row.meta?.action==='olt-bridge-result'));assert.equal(lastSaveOptions.includeCore,false);
  bridge.read=async()=>{fixture.users.find(row=>row.role==='admin').active=false;return{ports:[]};};assert.equal((await request('admin','POST',endpoint,{action:'read'})).status,403);assert.deepEqual({customers:fixture.customers,payments:fixture.payments,invoices:fixture.invoices},before);
@@ -76,14 +120,15 @@ test('bandwidth API enforces role/NAS/CSRF and audits without changing customer/
  const result=await request('admin','POST',endpoint,{action:'apply',token:'unit'});assert.equal(result.status,200,JSON.stringify(result.body));assert.equal(writes,1);assert(fixture.activity.some(row=>row.meta?.action==='olt-bandwidth-result'));assert.deepEqual({customers:fixture.customers,payments:fixture.payments,invoices:fixture.invoices},before);assert.equal(lastSaveOptions.includeCore,false);
  }finally{Object.assign(bandwidth,original);}
 });
-test('head technicians can inspect per-ONU profiles within NAS scope, with forced reads and current-role revalidation',async()=>{
+test('staff and head technicians can inspect per-ONU profiles within NAS scope, with forced reads and current-role revalidation',async()=>{
  reset();const profiles=require('../src/olt-zte-profiles'),old=profiles.readOnu,device=require('../src/olt-monitor').validateDevice(fixture,{name:'ONU Profiles Unit',vendor:'zte',host:'192.0.2.46',community:'unit',cliEnabled:true,cliUsername:'unit',cliPassword:'unit',nasId:'nas-a'});fixture.oltDevices=[device];let reads=0,forced=false;
  profiles.readOnu=async(data,current,address,options)=>{reads++;forced=options.force;return{address,serialNumber:'HWTCAABBCCDD',type:'UNIT',services:[]};};
  try{const endpoint='/'+device.id+'/service-profiles',input={action:'inspect',address:'1/1/13:1',serialNumber:'HWTCAABBCCDD',force:true};
-  for(const role of['technician','finance','collector','reseller_voucher'])assert.equal((await request(role,'POST',endpoint,input)).status,403);
+  for(const role of['finance','collector','reseller_voucher'])assert.equal((await request(role,'POST',endpoint,input)).status,403);
   const head=fixture.users.find(row=>row.role==='technician');head.position='Kepala Teknisi';head.lockedNasIds=['nas-b'];assert.equal((await request('technician','POST',endpoint,input)).status,404);head.lockedNasIds=['nas-a'];
   assert.equal((await request('technician','POST',endpoint,input,false)).status,419);assert.equal(reads,0);assert.equal((await request('technician','POST',endpoint,input)).status,200);assert(forced);assert.equal((await request('secretary','POST',endpoint,input)).status,200);
-  profiles.readOnu=async()=>{head.position='Staf Teknisi';return{address:input.address,serialNumber:input.serialNumber};};assert.equal((await request('technician','POST',endpoint,input)).status,403);
+  head.position='Staf Teknisi';assert.equal((await request('technician','POST',endpoint,input)).status,200);
+  profiles.readOnu=async()=>{head.role='finance';return{address:input.address,serialNumber:input.serialNumber};};assert.equal((await request('technician','POST',endpoint,input)).status,403);
   profiles.readOnu=async()=>{fixture.users.find(row=>row.role==='admin').active=false;return{address:input.address,serialNumber:input.serialNumber};};assert.equal((await request('admin','POST',endpoint,input)).status,403);
  }finally{profiles.readOnu=old;}
 });

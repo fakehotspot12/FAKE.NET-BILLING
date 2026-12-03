@@ -80,14 +80,101 @@ test('serial identity never depends on path discovery or queries native objects 
   assert.equal(result.commits, 1);
   assert.equal(result.writable, false);
 });
-test('IPTR069 reads cached connection-request addresses with two committed declaration stages', () => {
+test('IPTR069 retains a cached connection-request address when no management WAN is known', () => {
   for (const prefix of ['InternetGatewayDevice', 'Device']) {
     const values = { [`${prefix}.ManagementServer.ConnectionRequestURL`]: 'http://172.16.107.8:7547/opaque' };
     const result = evaluate(ipSource, values);
-    assert.equal(result.value, '172.16.107.8'); assert.equal(result.commits, 2);
+    assert.equal(result.value, '172.16.107.8');
     assert.equal(bootstrapFunction('managementIp', makeDevice(values, 'sample')), '172.16.107.8');
-    assert(!result.reads.some(row => /WANDevice/.test(row.parameter)), 'Skip WAN discovery when the management address exists');
+    assert(result.reads.every(row => row.freshness.path === 1 || row.freshness.value === 1));
   }
+});
+
+test('a live dedicated TR069 WAN outranks a connection-request URL on PPPoE', () => {
+  const ppp = 'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1';
+  const management = 'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.2.WANIPConnection.1';
+  const values = {
+    'InternetGatewayDevice.ManagementServer.ConnectionRequestURL': 'http://172.16.50.80:7547/',
+    [`${ppp}.ExternalIPAddress`]: '172.16.50.80', [`${ppp}.ConnectionStatus`]: 'Connected',
+    [`${ppp}.Name`]: '1_TR069_INTERNET_R_VID_101', [`${ppp}.X_HW_SERVICELIST`]: 'INTERNET',
+    [`${management}.ExternalIPAddress`]: '172.16.181.213', [`${management}.ConnectionStatus`]: 'Connected',
+    [`${management}.Enable`]: true, [`${management}.ConnectionType`]: 'IP_Routed',
+    [`${management}.Name`]: '2_TR069_R_VID_100', [`${management}.X_HW_SERVICELIST`]: 'TR069'
+  };
+  assert.equal(evaluate(ipSource, values).value, '172.16.181.213');
+  assert.equal(bootstrapFunction('managementIp', makeDevice(values, 'sample')), '172.16.181.213');
+});
+
+test('a routed DHCP management WAN wins over a shared OMCI PPPoE WAN, even with combined service flags', () => {
+  const ppp = 'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.2.WANPPPConnection.1';
+  const management = 'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.3.WANIPConnection.1';
+  const values = {
+    'InternetGatewayDevice.ManagementServer.ConnectionRequestURL': 'http://172.16.50.53:7547/',
+    [`${ppp}.ExternalIPAddress`]: '172.16.50.53', [`${ppp}.ConnectionStatus`]: 'Connected',
+    [`${ppp}.X_CT-COM_ServiceList`]: 'INTERNET_VoIP_TR069',
+    [`${management}.ExternalIPAddress`]: '172.16.187.245', [`${management}.ConnectionStatus`]: 'Connected',
+    [`${management}.ConnectionType`]: 'IP_Routed', [`${management}.X_CT-COM_ServiceList`]: 'INTERNET_TR069_VoIP'
+  };
+  assert.equal(evaluate(ipSource, values).value, '172.16.187.245');
+});
+
+test('connecting, disabled and bridged WANs never replace the working request endpoint', () => {
+  const base = 'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.4.WANIPConnection.1';
+  for (const state of [
+    { ConnectionStatus: 'Connecting' }, { ConnectionStatus: 'Disconnected' }, { Status: 'Down' },
+    { Enable: false }, { Enable: '0' }, { Enable: 'false' }, { ConnectionType: 'IP_Bridged' }
+  ]) {
+    const values = {
+      'InternetGatewayDevice.ManagementServer.ConnectionRequestURL': 'http://172.16.50.118:7547/',
+      [`${base}.ExternalIPAddress`]: '172.16.187.230', [`${base}.X_CT-COM_ServiceList`]: 'TR069'
+    };
+    for (const [key, value] of Object.entries(state)) values[`${base}.${key}`] = value;
+    assert.equal(evaluate(ipSource, values).value, '172.16.50.118');
+  }
+});
+
+test('shared Internet/TR069 service remains the same IP when no separate active management WAN exists', () => {
+  const base = 'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.2.WANPPPConnection.1';
+  const values = {
+    'InternetGatewayDevice.ManagementServer.ConnectionRequestURL': 'http://172.16.51.99:7547/',
+    [`${base}.ExternalIPAddress`]: '172.16.51.99', [`${base}.ConnectionStatus`]: 'Connected',
+    [`${base}.X_CT-COM_ServiceList`]: 'INTERNET_VoIP_TR069'
+  };
+  assert.equal(evaluate(ipSource, values).value, '172.16.51.99');
+});
+
+test('a shared PPPoE WAN never replaces a distinct management endpoint with sparse native metadata', () => {
+  const ip = 'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANIPConnection.1';
+  const ppp = 'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.2';
+  const values = {
+    'InternetGatewayDevice.ManagementServer.ConnectionRequestURL': 'http://172.16.187.157:7547/',
+    [`${ip}.ExternalIPAddress`]: '172.16.187.157',
+    [`${ppp}.ExternalIPAddress`]: '172.16.50.114', [`${ppp}.ConnectionStatus`]: 'Connected',
+    [`${ppp}.X_ZTE-COM_ServiceList`]: 'INTERNET_VoIP_TR069'
+  };
+  assert.equal(evaluate(ipSource, values).value, '172.16.187.157');
+});
+
+test('equally ranked management WANs require exact endpoint evidence instead of selecting the first row', () => {
+  const values = {};
+  for (const [index, ip] of [[2, '10.100.1.2'], [4, '10.100.1.4']]) {
+    const base = `InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${index}.WANIPConnection.1`;
+    values[`${base}.ExternalIPAddress`] = ip;
+    values[`${base}.ConnectionStatus`] = 'Connected';
+    values[`${base}.X_CT-COM_ServiceList`] = 'TR069';
+  }
+  assert.equal(evaluate(ipSource, values).value, '');
+  values['InternetGatewayDevice.ManagementServer.ConnectionRequestURL'] = 'http://10.100.1.4:7547/';
+  assert.equal(evaluate(ipSource, values).value, '10.100.1.4');
+});
+
+test('native Internet-only service flags override a misleading TR069 WAN name', () => {
+  const base = 'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1';
+  const values = {
+    [`${base}.ExternalIPAddress`]: '172.16.50.80', [`${base}.ConnectionStatus`]: 'Connected',
+    [`${base}.Name`]: '1_TR069_INTERNET_R_VID_101', [`${base}.X_HW_SERVICELIST`]: 'INTERNET'
+  };
+  assert.equal(evaluate(ipSource, values).value, '');
 });
 test('missing connection-request URLs fall back only to an explicitly identified routed TR069 WAN', () => {
   for (const connection of ['WANIPConnection', 'WANPPPConnection']) {

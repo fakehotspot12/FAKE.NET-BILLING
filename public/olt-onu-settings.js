@@ -2,7 +2,7 @@
 (() => {
  'use strict';
  async function open(ctx){
-  const {row,selected,owner,openForm,esc,active}=ctx;
+  const {row,selected,openForm,esc,active}=ctx;
   openForm('Pengaturan ONU',`<div class="full olt-onu-settings"><header class="olt-settings-heading"><div><strong>${esc(selected.customerName||selected.name||selected.serialNumber)}</strong><small>${esc(selected.serialNumber)} · PON ${esc(selected.ponKey)} / ONU ${esc(selected.onuId)}</small></div><span class="olt-badge">${esc(row.vendor.toUpperCase())}</span></header><nav class="olt-settings-tabs" role="tablist" aria-label="Pengaturan ONU">${[['services','Layanan'],['bridge','LAN / WiFi'],['hosts','IP Host'],['wan','WAN'],['acs','ACS / TR069']].map(([id,label],i)=>`<button type="button" role="tab" data-settings-tab="${id}" aria-selected="${i===0}" tabindex="${i===0?0:-1}">${label}</button>`).join('')}</nav><section id="oltSettingsContent" class="olt-form" role="tabpanel"></section></div>`,async()=>false);
   const root=document.getElementById('oltSettingsContent').closest('.olt-onu-settings'),pane=root.querySelector('#oltSettingsContent'),dialog=root.closest('dialog'),form=root.closest('form');
   dialog.classList.add('olt-settings-dialog');const cache={},controls=new AbortController();let generation=0,loading=false,dirty=false;

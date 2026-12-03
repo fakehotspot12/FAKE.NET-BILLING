@@ -8,7 +8,7 @@ function reply(command,model){
  if(command==='show gpon remote-onu capability '+iface)return fns.reply(command,model).replace('OLT#','IP host number: 2\nVEIP number: 1\nOLT#');
  if(command==='show onu running config '+iface)return fns.reply(command,model).replace('!\n',model.trLines.join('\n')+'\n!\n');
  if(command==='show gpon remote-onu ip-host '+iface)return[1,2].map(id=>`Host ID: ${id}\nIP addres: 0.0.0.0\nDHCP enable: ${id===1&&model.trLines.some(line=>line.startsWith('ip-host 1 '))?'enable':'disable'}\nCurrent IP address: 0.0.0.0\n`).join('\n')+'OLT#';
- if(/^(?:switchport-bind |ip-host |vlan-filter|tr069-mgmt )/.test(command)){if(!model.trLines.includes(command))model.trLines.push(command);return`OLT(gpon-onu-mng ${model.onu.address})#`;}
+ if(/^(?:switchport-bind |ip-host |vlan-filter|tr069-mgmt |wan \d+ service )/.test(command)){if(!model.trLines.includes(command))model.trLines.push(command);return`OLT(gpon-onu-mng ${model.onu.address})#`;}
  return fns.reply(command,model);
 }
 const response=(commands,model)=>({success:true,submitted:commands.some(line=>/^(?:ip-host |vlan-filter|tr069-mgmt )/.test(line)),outputs:commands.map(command=>({command,stdout:reply(command,model)}))});
@@ -32,6 +32,19 @@ test('automatic registration can provision management DHCP without enabling TR06
 test('registration reuses VLAN100/GEM1/service1, configures only management and never claims ACS Inform',async()=>{
  const f=await fixture();assert(f.job.tr069Result.configured);assert.equal(f.job.tr069Result.acsVerified,false);assert.equal(f.job.tr069Result.dhcpAddress,null);assert.equal(f.model.onu.services.length,3);assert.equal(f.model.management.length,3);assert.equal(f.sent.filter(line=>/^service-port 1 /.test(line)).length,1);assert.equal(f.sent.filter(line=>/^service FBV100 /.test(line)).length,1);
  assert.deepEqual(tr.plan(f.state,config).writes,[]);assert(!f.sent.some(line=>/^switchport-bind.*(?:ethuni|wifi|veip)|^no |^vlan 100|^reboot|^shutdown/.test(line)));
+});
+test('management pushes request only VoIP and TR069 while native storage never claims CPE service verification',async()=>{
+ const f=await fixture();assert(f.sent.includes('wan 1 service tr069 voip'));
+ assert.deepEqual(f.job.tr069Result.servicePolicy,{requested:'VoIP_TR069',cpeVerified:false,hostId:1,nativeConfigured:true});
+ assert(!f.sent.some(line=>/^wan \d+ service .*internet/i.test(line)));
+ assert.deepEqual(tr.managementService(f.state,1).writes,[]);
+});
+test('existing Internet WAN policies, explicit host service mappings and unverified host indexes are never overwritten',()=>{
+ for(const line of['wan 1 service internet','wan 1 service internet tr069 voip','wan 1 ssid 1','pppoe 1 nat enable user retained password retained','wan-ip 1 mode dhcp','ip-service-map 1 host 2']){
+  const state={management:[line]},value=tr.managementService(state,1);assert.deepEqual(value.writes,[]);assert.equal(value.nativeConfigured,false);assert(value.reason);
+ }
+ assert.deepEqual(tr.managementService({management:[]},2).writes,[]);
+ assert.deepEqual(tr.managementService({management:['wan 2 service tr069 voip']},2).writes,[]);
 });
 test('disabled/default preset never sends any TR069 commands; enabling requires existing VLAN100 selection',async()=>{
  const f=await fixture(false);assert.equal(f.job.tr069Result,undefined);assert.deepEqual(f.model.trLines,[]);const preset=pnp.presets(f.device)[fns.key];assert.throws(()=>pnp.savePreset(f.data,f.device,f.actor,{...preset,vlans:[101],tr069:config,presetRevision:preset.revision}),/VLAN100/);

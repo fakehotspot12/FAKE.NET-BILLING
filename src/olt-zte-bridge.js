@@ -287,7 +287,7 @@ function verifyStep(outputs, grant, index, prompt) {
   if (index === grant.commands.length - 1) { verifyResult({ success: true, outputs }, grant); grant.verified = true; }
 }
 function check(data, device, actor, mutating = false) {
-  pnp.check(data, device, actor, { readOnly: !mutating });
+  pnp.checkOnu(data, device, actor, { readOnly: !mutating });
   if (mutating && (require('./olt-zte-registration').isBusy(device.id) || require('./olt-zte-bandwidth').isBusy(device.id) || require('./olt-pon').isBusy?.(device.id))) fail('Tunggu operasi OLT lainnya selesai.', 429);
 }
 function reserve(device, readOnly = false) {
@@ -374,17 +374,22 @@ async function execute(data, device, actor, input, options = {}) {
   if (process.env.MIGRATION_MODE === '1' && options.explicitDevAccess !== true) fail('Dev memerlukan izin perubahan perangkat yang eksplisit.');
   reserve(device); writes.add(device.id); plan.used = true;
   try {
+    let selectedPlan=plan;
+    if(options.rebaseLatest===true){const raw=await run(data,device,plan.value.target,{...options,kind:plan.value.kind}),state=inspect(raw,plan.value.target,false,plan.value.kind);
+      if(['model','vendor','omcc','ethernet','wifi'].some(key=>state[key]!==plan.state[key]))fail('Kemampuan ONU berubah. Baca ulang antarmuka.');
+      const value=build(state,{...plan.value.target,kind:plan.value.kind,port:plan.value.port,mode:plan.value.mode,vlans:plan.value.vlans});selectedPlan={...plan,state,value};
+    }
     for(const key of ssidCache.keys())if(key.startsWith(pnp.signature(device)+':'))ssidCache.delete(key);
     require('./olt-zte-view').invalidate(device);let result,admissionError;
-    try { result = await run(data, device, plan.value.target, {...options,transportOptions:{...(options.transportOptions||{}),beforeCliSession:async()=>{try{if(plan.expires<Date.now())fail('Rencana binding kedaluwarsa');check(data,device,actor);await options.beforeSend(plan.value);}catch(error){admissionError=error;throw error;}}}}, authorize(plan.state, plan.value)); } catch { if(admissionError)throw admissionError;result = { success: false, submitted: null }; }
+    try { result = await run(data, device, selectedPlan.value.target, {...options,transportOptions:{...(options.transportOptions||{}),beforeCliSession:async()=>{try{if(plan.expires<Date.now())fail('Rencana binding kedaluwarsa');check(data,device,actor);await options.beforeSend(selectedPlan.value);}catch(error){admissionError=error;throw error;}}}}, authorize(selectedPlan.state, selectedPlan.value)); } catch { if(admissionError)throw admissionError;result = { success: false, submitted: null }; }
     let actual;
-    if (result.success) try { actual = verifyResult(result, plan); } catch {}
+    if (result.success) try { actual = verifyResult(result, selectedPlan); } catch {}
     const verified = Boolean(actual), submitted = result.submitted === true, uncertain = result.submitted == null || submitted && !verified;
     for (const key of cache.keys()) if (key.startsWith(pnp.signature(device) + ':')) cache.delete(key);
     profiles.invalidate(device);require('./olt-zte-view').invalidate(device);
     if (actual) cache.set(cacheKey(device, plan.value.target, plan.value.kind), { state: actual, at: Date.now() });
     plan.result = { ok: verified, verified, submitted, uncertain, ...(actual ? { snapshot: publicState(actual) } : {}), message: verified ? 'Binding antarmuka dan VLAN terpilih dikonfirmasi melalui OMCI. Konfigurasi lain tetap.' : uncertain ? 'Hasil belum pasti. Baca ulang konfigurasi; tidak ada pengiriman ulang otomatis.' : 'Binding belum diterapkan. Periksa kembali koneksi dan konfigurasi.' };
-    try { await options.afterSend(plan.result, plan.value); } catch { plan.result.persistenceWarning = true; plan.result.message += ' Audit hasil belum tersimpan.'; }
+    try { await options.afterSend(plan.result, selectedPlan.value); } catch { plan.result.persistenceWarning = true; plan.result.message += ' Audit hasil belum tersimpan.'; }
     return structuredClone(plan.result);
   } finally { writes.delete(device.id); release(device); }
 }

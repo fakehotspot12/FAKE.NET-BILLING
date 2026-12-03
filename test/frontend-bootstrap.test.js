@@ -102,7 +102,7 @@ test('ONU lists open the first physical PON and stay bounded to eight for every 
   assert.doesNotMatch(source, /onuSlots|focusedOnu|data-onu-focus|olt-onu-grid|olt-onu-slot/);
   assert.match(source, /device\?\.ponOverview/);
   assert.match(source, /view\.pon=ports\[0\]\?\.ponKey\|\|''/);
-  assert.match(source, /if\(!searching&&\(!ports\.length\|\|!allPons&&!view\.pon\)\)\{latestDetails=null;[\s\S]*?return;\}/);
+  assert.match(source, /if\(!globalSearch&&!searching&&\(!ports\.length\|\|!allPons&&!view\.pon\)\)\{latestDetails=null;[\s\S]*?return;\}/);
   assert.match(source, /const searching=Boolean\(view\.search\.trim\(\)\),allPons=searching\|\|view\.allPons&&crossPonStates\.has\(view\.status\)/);
   assert.doesNotMatch(source, /id="oltLimit"/);
   assert.match(source, /crossPonStates\.has\(view\.status\)\?`<button[^`]+>Hasil Filter</);

@@ -18,7 +18,7 @@ function reply(command,m){
  if(command.startsWith('no vlan-filter-mode iphost ')){m.extra=m.extra.filter(row=>!row.startsWith(command.slice(3)+' '));return managementPrompt;}
  if(command.startsWith('no vlan-filter iphost ')){m.extra=m.extra.filter(row=>row!==command.slice(3));return managementPrompt;}
  if(/^ip-host \d+ dhcp-enable /.test(command))m.extra=m.extra.filter(row=>!row.startsWith(command.split(' ').slice(0,2).join(' ')+' dhcp-enable '));
- if(/^(?:ip-host|vlan-filter(?:-mode)?|switchport-bind) /.test(command)){if(!m.extra.includes(command))m.extra.push(command);return managementPrompt;}
+ if(/^(?:ip-host|vlan-filter(?:-mode)?|switchport-bind) /.test(command)||/^wan \d+ service /.test(command)){if(!m.extra.includes(command))m.extra.push(command);return managementPrompt;}
  return base.reply(command,m);
 }
 const response=(commands,m)=>({success:true,submitted:commands.includes('configure terminal'),outputs:commands.map(command=>({command,stdout:reply(command,m)}))});

@@ -2,7 +2,7 @@
 const crypto=require('node:crypto'),acs=require('./olt-zte-acs'),pnp=require('./olt-zte-pnp'),reg=require('./olt-zte-registration'),policy=require('./olt-acs-policy'),connection=require('./olt-zte-management-cleanup').connection;
 const terminal=new Set(['done','protected','uncertain']);
 const huawei=serial=>/^HWTC[A-F0-9]{8}$/.test(serial||'');
-const enabled=(device,serial)=>device.vendor==='zte'&&policy.settings(device).huaweiManagementEnabled===true&&(!serial||huawei(serial));
+const enabled=(device,serial)=>!policy.newOnly(device)&&device.vendor==='zte'&&policy.settings(device).huaweiManagementEnabled===true&&(!serial||huawei(serial));
 const current=device=>device.onuHuaweiManagement?.connection===connection(device)?device.onuHuaweiManagement:null;
 const pending=device=>device.enabled&&device.cliEnabled&&enabled(device)&&current(device)?.status==='pending';
 const vlanJob=(device,serial)=>require('./olt-zte-vlan-sync').jobs(device).find(job=>job.vlans.includes(100)&&job.items.some(row=>row.serialNumber===serial));

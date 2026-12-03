@@ -3,15 +3,66 @@
 const MAX_ONUS=8192,MAX_PONS=128,READ_BUDGET_MS=45000;
 const METADATA_MS=1800000,RX_MS=900000;
 const liveCache=new Map(),livePending=new Map(),liveAttempts=new Map();
+const activityCache=new Map(),activityPending=new Map(),activityAttempts=new Map();
+const ACTIVITY_TTL_MS=60000,ACTIVITY_RETRY_MS=15000;
 const META_OIDS={serial:'.1.3.6.1.4.1.3902.1082.500.10.2.3.3.1.18',name:'.1.3.6.1.4.1.3902.1082.500.10.2.3.3.1.2',distance:'.1.3.6.1.4.1.3902.1082.500.10.2.3.10.1.2'};
 const tidy=value=>String(value||'').replace(/--\s*More\s*--\s*/gi,'').replace(/\r/g,'');
 function position(value){const m=String(value||'').match(/^(\d{1,2})\/(\d{1,2})\/(\d{1,2}):([1-9]\d{0,3})$/);if(!m)return null;const[frame,slot,pon,onuId]=m.slice(1).map(Number);return frame<=31&&slot<=31&&pon>=1&&pon<=32&&onuId<=1024?{frame,slot,pon,onuId,ponKey:`${frame}/${slot}/${pon}`,id:`${frame}/${slot}/${pon}:${onuId}`}:null;}
+function eventTime(raw,zone){
+ if(!/^20\d\d-\d\d-\d\d \d\d:\d\d:\d\d$/.test(raw||''))return'';
+ const parts=raw.match(/\d+/g).map(Number),wall=Date.UTC(parts[0],parts[1]-1,...parts.slice(2));
+ if(new Date(wall).toISOString().slice(0,19).replace('T',' ')!==raw)return'';
+ if(!zone)return'';
+ try{
+  const format=new Intl.DateTimeFormat('en-GB',{timeZone:zone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
+  let time=wall;for(let i=0;i<3;i++){const p=Object.fromEntries(format.formatToParts(time).filter(row=>row.type!=='literal').map(row=>[row.type,Number(row.value)]));time+=wall-Date.UTC(p.year,p.month-1,p.day,p.hour,p.minute,p.second);}
+  return new Date(time).toISOString();
+ }catch{return'';}
+}
+function activityHistory(text,target,clock='',at=Date.now()){
+ const source=tidy(text),field=label=>{const matches=[...source.matchAll(new RegExp('^[ \\t]*'+label+'[ \\t]*:[ \\t]*([^\\n]*)','gm'))];return matches.length===1?matches[0][1].trim():'';};
+ if(field('ONU interface')!=='gpon-onu_'+target.id||field('Serial number').toUpperCase()!==target.serialNumber||!/^\s*Authpass Time\s+OfflineTime\s+Cause\s*$/m.test(source))throw Error('Identitas atau riwayat ONU belum terverifikasi');
+ const zone=tidy(clock).match(/\b((?:Asia|Europe|America|Africa|Australia|Pacific|Etc)\/[A-Za-z0-9_+\-/]+|UTC)\s*$/m)?.[1]||'';
+ const events=[];for(const line of source.split('\n')){
+  const match=line.match(/^\s*(\d+)\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\s+(\S+))?\s*$/);if(!match)continue;
+  if(events.some(row=>row.index===Number(match[1]))||events.length>=32)throw Error('Riwayat ONU ambigu');const event={index:Number(match[1]),up:match[2].startsWith('20')?match[2]:'',down:match[3].startsWith('20')?match[3]:''};for(const raw of[event.up,event.down].filter(Boolean))if(!eventTime(raw,'UTC'))throw Error('Tanggal riwayat ONU tidak valid');events.push(event);
+ }
+ const last=key=>events.map(row=>row[key]).filter(Boolean).sort().at(-1)||'',up=last('up'),down=last('down');
+ if(!up&&!down)throw Error('Waktu kejadian ONU belum dilaporkan OLT');
+ for(const raw of[up,down].filter(Boolean))if(!eventTime(raw,'UTC'))throw Error('Tanggal riwayat ONU tidak valid');
+ return{source:'zte-cli-history',lastUpAt:eventTime(up,zone),lastDownAt:eventTime(down,zone),lastUpLocal:up,lastDownLocal:down,timeZone:zone,checkedAt:new Date(at).toISOString()};
+}
+async function enrichActivity(data,device,rows,options={}){
+ if(device.vendor!=='zte'||!device.enabled||!device.cliEnabled||!device.cliPasswordEnc||/^demo-olt-/.test(device.id)||process.env.MIGRATION_MODE==='1')return rows;
+ const now=options.now??Date.now(),signature=require('./olt-zte-pnp').signature(device),markers=require('./olt-planned-reboot').index(data,now),needed=[],keys=new Map(),reboots=new Map();
+ for(const row of rows.slice(0,8)){
+  const p=position(row.id);if(!p||p.id!==row.id||!/^[A-Z0-9]{12}$/.test(row.serialNumber||'')||row.identityAmbiguous)continue;
+  const reboot=(markers.get(row.serialNumber)||[]).filter(marker=>(!marker.oltId||marker.oltId===device.id)&&(!marker.onuIndex||marker.onuIndex===row.id)).map(marker=>marker.startedAt).sort().at(-1)||'';
+  const key=signature+':'+row.id+':'+row.serialNumber,entry=activityCache.get(key);keys.set(row.id+':'+row.serialNumber,key);reboots.set(key,reboot);
+  if(!entry||now-entry.at>=ACTIVITY_TTL_MS||entry.status!==row.status||entry.reboot!==reboot)needed.push({...row,reboot,key});
+ }
+ const connection=signature;
+ if(needed.length&&!activityPending.has(connection)&&activityPending.size<2&&now-(activityAttempts.get(connection)||0)>=ACTIVITY_RETRY_MS&&!require('./olt-terminal').isOpen(device.id)){
+  activityAttempts.set(connection,now);while(activityAttempts.size>32)activityAttempts.delete(activityAttempts.keys().next().value);
+  const task=(async()=>{
+   await Promise.resolve();
+   try{
+    const commands=['enable','terminal length 0','show clock',...needed.map(row=>'show gpon onu detail-info gpon-onu_'+row.id)];
+    let result;if(options.read)result=await options.read(commands);else{const vendors=require('./olt-vendors'),[,context,transport]=await vendors.loadLibrary();result=await context.withContext(data,device,()=>transport.executeOltCommands({olt:vendors.legacyDevice(device),password:context.decryptSecret(device.cliPasswordEnc),commands,timeoutMs:12000}),{cliQueue:true,localZteReads:true,timeoutMs:14000});}
+    if(!result?.success)return;const clock=output(result,'show clock');
+    for(const row of needed)try{const activity=activityHistory(output(result,'show gpon onu detail-info gpon-onu_'+row.id),row,clock);activityCache.delete(row.key);activityCache.set(row.key,{activity,at:Date.now(),status:row.status,reboot:row.reboot});}catch{}
+    while(activityCache.size>512)activityCache.delete(activityCache.keys().next().value);
+   }catch{}finally{activityPending.delete(connection);}
+  })();activityPending.set(connection,task);if(options.background===false)await task;
+ }else if(options.background===false&&activityPending.has(connection))await activityPending.get(connection);
+ return rows.map(row=>{const key=keys.get(row.id+':'+row.serialNumber),entry=activityCache.get(key);return entry?{...row,activity:{...entry.activity,stale:Date.now()-entry.at>=ACTIVITY_TTL_MS||entry.status!==row.status||entry.reboot!==reboots.get(key)}}:row;});
+}
 function output(result,command){if(!result?.success)throw Error('Inventory CLI ZTE belum terbaca lengkap');const matches=(result.outputs||[]).filter(row=>row.command===command);if(matches.length!==1)throw Error('Tabel ZTE tidak lengkap');return tidy(matches[0].stdout);}
-function states(value){
+function states(value,{details=false}={}){
  const text=tidy(value);if(!/OnuIndex\s+Admin State\s+OMCC State\s+Phase State\s+Channel/.test(text))throw Error('Format status ONU ZTE belum dikenali');
  const rows=new Map();for(const line of text.split('\n')){const match=line.trim().match(/^(\d+\/\d+\/\d+:\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$/);if(!match){if(/^\s*\d+\/\d+\/\d+:/.test(line))throw Error('Baris status ONU terpotong');continue;}const p=position(match[1]);if(!p||rows.has(p.id)||rows.size>=MAX_ONUS)throw Error('Posisi ONU ZTE tidak valid atau ganda');
   const phase=match[4].toLowerCase().replace(/[-_]/g,''),admin=match[2].toLowerCase()==='enable',online=phase==='working'&&admin&&match[3].toLowerCase()==='enable',power=['dyinggasp','poweroff','pwrdown'].includes(phase),los=['los','losi','losf'].includes(phase),offline=power||los||['offline','down','disabled'].includes(phase);
-  rows.set(p.id,{...p,status:online?'online':offline?'offline':'unknown',condition:online?'online':offline?(admin&&power?'dying-gasp':admin&&los?'los':'other'):'unknown',downCause:offline&&admin&&(power||los)?match[4]:'',causeKnown:offline&&admin&&(power||los)});
+  rows.set(p.id,{...p,status:online?'online':offline?'offline':'unknown',condition:online?'online':offline?(admin&&power?'dying-gasp':admin&&los?'los':'other'):'unknown',downCause:offline&&admin&&(power||los)?match[4]:'',causeKnown:offline&&admin&&(power||los),...(details?{phaseState:phase}:{})});
  }
  const total=text.match(/ONU Number:\s*(\d+)\s*\/\s*(\d+)/i);if(!total||Number(total[2])!==rows.size||Number(total[1])!==[...rows.values()].filter(row=>row.status==='online').length)throw Error('Jumlah ONU ZTE tidak cocok dengan tabel; pembacaan ditahan');return rows;
 }
@@ -80,8 +131,9 @@ function enrich(result,previous,columns,optics,now=Date.now(),verifiedIdentities
  result.rows=result.rows.map(row=>{if(row.identityAmbiguous)return row;const saved=old.get(row.id+':'+row.serialNumber),key=metadataKey(row),observed=columns.serial?.get(key),serial=observed?.match(/^1,([A-Z0-9]{12})$/i)?.[1]?.toUpperCase();if(observed!==undefined&&serial!==row.serialNumber)return row;
   const verified=serial===row.serialNumber||verifiedIdentities.get(row.id)===row.serialNumber,named=verified?columns.name?.get(key):undefined,distanceText=verified?columns.distance?.get(key):undefined,distance=distanceText&&/^\d+$/.test(distanceText)?Number(distanceText):null;
   const nameAt=saved?.nameCheckedAt||saved?.metadataCheckedAt,distanceAt=saved?.distanceCheckedAt||saved?.metadataCheckedAt,hasDistance=distance!==null&&distance>0&&distance<=100000;
+  const nativeName=typeof saved?.nativeName==='string'&&saved.nativeName.length<=64?saved.nativeName:'',nativeNameAt=saved?.nativeNameAt||'',freshName=typeof named==='string'&&named.trim()?named:'';
   const value=verified?optics.get(row.id):undefined,readAt=value?.at||saved?.rxPowerAt,power=value?value.value:saved?.rxPower,rxValid=row.status==='online'&&typeof power==='number'&&power<0&&power>=-60&&now-Date.parse(readAt||'')<RX_MS;
-  return{...row,name:named!==undefined?named:recent(nameAt)?saved.name:'',nameCheckedAt:named!==undefined?checkedAt:recent(nameAt)?nameAt:'',distance:hasDistance?distance:recent(distanceAt)?saved.distance:null,distanceCheckedAt:hasDistance?checkedAt:recent(distanceAt)?distanceAt:'',metadataCheckedAt:named!==undefined&&distanceText!==undefined?checkedAt:recent(saved?.metadataCheckedAt)?saved.metadataCheckedAt:'',metadataPending:row.status==='online'&&!hasDistance&&!(saved?.distance>0)&&distanceText===undefined&&(saved?.status!=='online'||saved?.metadataPending===true),rxPower:rxValid?power:null,rxPowerAt:value?value.at:saved?.rxPowerAt||'',rxPending:row.status==='online'&&!value&&(saved?.status!=='online'||saved?.rxPending===true||saved?.rxPending===undefined&&saved?.rxPower===null),rxSource:rxValid?'zte-cli-onu-rx':''};
+  return{...row,name:freshName||nativeName||(named!==undefined?named:recent(nameAt)?saved.name:''),nameCheckedAt:freshName?checkedAt:nativeName?nativeNameAt:named!==undefined?checkedAt:recent(nameAt)?nameAt:'',...(nativeName?{nativeName:freshName||nativeName,nativeNameAt:freshName?checkedAt:nativeNameAt}:{}),distance:hasDistance?distance:recent(distanceAt)?saved.distance:null,distanceCheckedAt:hasDistance?checkedAt:recent(distanceAt)?distanceAt:'',metadataCheckedAt:named!==undefined&&distanceText!==undefined?checkedAt:recent(saved?.metadataCheckedAt)?saved.metadataCheckedAt:'',metadataPending:row.status==='online'&&!hasDistance&&!(saved?.distance>0)&&distanceText===undefined&&(saved?.status!=='online'||saved?.metadataPending===true),rxPower:rxValid?power:null,rxPowerAt:value?value.at:saved?.rxPowerAt||'',rxPending:row.status==='online'&&!value&&(saved?.status!=='online'||saved?.rxPending===true||saved?.rxPending===undefined&&saved?.rxPower===null),rxSource:rxValid?'zte-cli-onu-rx':''};
  });return result;
 }
 async function read(data,device,helpers={},options={}){
@@ -117,4 +169,4 @@ async function read(data,device,helpers={},options={}){
  result.ports=await require('./olt-pon').readPortStates(device,result.ports,options.previousSnapshot?.ports,run,deadline);
  return result;
 }
-module.exports={read,readStatus,overlayStatus,states,base,cards,join,powers,metadataColumn,metadataKey,selectTelemetryPons,enrich,position,META_OIDS,METADATA_MS,RX_MS,MAX_ONUS,MAX_PONS,READ_BUDGET_MS};
+module.exports={read,readStatus,overlayStatus,states,base,cards,join,powers,metadataColumn,metadataKey,selectTelemetryPons,enrich,position,activityHistory,eventTime,enrichActivity,ACTIVITY_TTL_MS,META_OIDS,METADATA_MS,RX_MS,MAX_ONUS,MAX_PONS,READ_BUDGET_MS};

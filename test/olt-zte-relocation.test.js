@@ -48,7 +48,7 @@ test('automatic relocation removes only the exact offline old registration, pres
  const restored=JSON.parse(require('../src/secure-secrets').decryptSecret(f.data,JSON.parse(text).payload));assert.equal(restored.serialNumber,f.serial);assert.equal(restored.oldAddress,old);assert(restored.raw.outputs.some(x=>x.stdout.includes('unit-backup-secret')));
  const safe=reg.publicJob(job);assert.equal(safe.relocation.oldAddress,old);assert(!Object.hasOwn(safe.relocation,'backupId'));assert(!JSON.stringify(safe).includes('unit-backup-secret'));
 });
-for(const scenario of['online','unknown','became-online','backup-failure','permission-changed','moved-again','other-changed-before','wrong-serial'])test('automatic relocation holds '+scenario+' without deleting either ONU or registering on top of it',async t=>{
+for(const scenario of['online','became-online','backup-failure','permission-changed','moved-again','other-changed-before','wrong-serial'])test('automatic relocation holds '+scenario+' without deleting either ONU or registering on top of it',async t=>{
  const f=await moved(t,scenario),job=await reg.processJob(f.data,f.device,f.actor,key,f.serial,{...f.options,automatic:true});
  assert.equal(job.status,'held');assert.deepEqual(f.counts(),{deletes:0,registrations:0});assert(f.oldModel.present);assert(!f.model.registered);
 });
@@ -70,4 +70,19 @@ test('a previous success on the destination PON does not block a fresh physical 
  reg.record(f.device,{id:'older-success',serialNumber:f.serial,ponKey:key,status:'verified'});f.device.onuRegistrationJobs.at(-1).updatedAt=new Date(Date.now()-180000).toISOString();
  reg.record(f.device,{id:'moved-out-success',serialNumber:f.serial,ponKey:'1/1/8',status:'verified'});
  assert.equal((await reg.tick(f.data,{...f.options,persist:async(device,job)=>reg.record(device,job)})).processed,1);assert.equal(reg.jobs(f.device).at(-1).status,'verified');assert.deepEqual(f.counts(),{deletes:1,registrations:1});
+});
+for(const online of [false,true])test('held former-PON work is resolved by fresh offline proof, not replayed or delayed by history '+online,async t=>{
+ const f=await moved(t,online?'online':'success'),plan=await reg.prepare(f.data,f.device,f.actor,{kind:'automation',ponKey:key,enabled:true},f.options);
+ reg.activate(f.data,f.device,f.actor,{token:plan.token,revision:plan.revision,confirmId:f.device.id,confirmTarget:key,confirmImpact:true});
+ reg.record(f.device,{id:'former-offline-tr069',serialNumber:f.serial,ponKey:'1/1/8',address:old,status:'held',message:'Konfigurasi layanan belum terverifikasi',diagnostic:{phase:'services',submitted:true},value:{serialNumber:f.serial,ponKey:'1/1/8',address:old}});
+ assert.equal((await reg.tick(f.data,{...f.options,persist:async(device,job)=>reg.record(device,job)})).processed,1);
+ assert.equal(reg.jobs(f.device).at(-1).status,online?'held':'verified');assert.deepEqual(f.counts(),online?{deletes:0,registrations:0}:{deletes:1,registrations:1});
+});
+for(const online of [false,true])test('returning to a former PON supersedes its old held history only after native relocation proof '+online,async t=>{
+ const f=await moved(t,online?'online':'success'),plan=await reg.prepare(f.data,f.device,f.actor,{kind:'automation',ponKey:key,enabled:true},f.options);
+ reg.activate(f.data,f.device,f.actor,{token:plan.token,revision:plan.revision,confirmId:f.device.id,confirmTarget:key,confirmImpact:true});
+ reg.record(f.device,{id:'old-destination-held',serialNumber:f.serial,ponKey:key,address:key+':1',status:'held',value:{serialNumber:f.serial,ponKey:key,address:key+':1'}});f.device.onuRegistrationJobs.at(-1).updatedAt=new Date(Date.now()-180000).toISOString();
+ reg.record(f.device,{id:'newer-native-success',serialNumber:f.serial,ponKey:'1/1/8',address:old,status:'verified',value:{serialNumber:f.serial,ponKey:'1/1/8',address:old}});
+ assert.equal((await reg.tick(f.data,{...f.options,persist:async(device,job)=>reg.record(device,job)})).processed,1);
+ assert.equal(reg.jobs(f.device).at(-1).status,online?'held':'verified');assert.deepEqual(f.counts(),online?{deletes:0,registrations:0}:{deletes:1,registrations:1});
 });

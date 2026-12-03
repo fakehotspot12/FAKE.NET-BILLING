@@ -18,7 +18,7 @@ function drain(id){
 export function releaseOlt(id){busy.delete(id);drain(id);}
 function releaseRead(id){const active=readers.get(id)||0;if(active<=1)readers.delete(id);else readers.set(id,active-1);drain(id);}
 function claimRead(id){if(busy.has(id)||waiting.get(id)?.length||(readers.get(id)||0)>=2)return false;readers.set(id,(readers.get(id)||0)+1);return true;}
-export function waitForOlt(id,{signal,timeoutMs=8000,priority=false,readOnly=false}={}){
+export function waitForOlt(id,{signal,timeoutMs=8000,priority=false,registration=false,readOnly=false}={}){
   if(signal?.aborted)return Promise.reject(Object.assign(Error('Permintaan terminal dibatalkan'),{status:409}));
   if(readOnly?claimRead(id):claimOlt(id))return Promise.resolve(readOnly);
   const queue=waiting.get(id)||[];
@@ -27,12 +27,14 @@ export function waitForOlt(id,{signal,timeoutMs=8000,priority=false,readOnly=fal
     let timer,settled=false;
     const clean=()=>{clearTimeout(timer);signal?.removeEventListener('abort',cancel);const at=queue.indexOf(entry);if(at>=0)queue.splice(at,1);if(!queue.length)waiting.delete(id);};
     const cancel=()=>{if(settled)return;settled=true;clean();reject(Object.assign(Error('Batas waktu antrean OLT tercapai. Tutup terminal manual jika masih terbuka, lalu periksa kembali.'),{status:429}));};
-    const entry={signal:signal||{aborted:false},readOnly,cancel,grant:()=>{if(settled)return;settled=true;clean();resolve(entry.readOnly);}};
-    if(priority)queue.unshift(entry);else queue.push(entry);waiting.set(id,queue);signal?.addEventListener('abort',cancel,{once:true});
-    timer=setTimeout(cancel,Math.max(1,Math.min(priority?20000:8000,timeoutMs)));
+    const rank=priority===true?2:registration===true?1:0;
+    const entry={signal:signal||{aborted:false},readOnly,rank,cancel,grant:()=>{if(settled)return;settled=true;clean();resolve(entry.readOnly);}};
+    const next=queue.findIndex(row=>(row.rank||0)<rank);
+    if(next<0)queue.push(entry);else queue.splice(next,0,entry);waiting.set(id,queue);signal?.addEventListener('abort',cancel,{once:true});
+    timer=setTimeout(cancel,Math.max(1,Math.min(rank?20000:8000,timeoutMs)));
   });
 }
-function acquireQueuedOlt(id,readOnly=false){const context=current();return waitForOlt(id,{signal:context.controller.signal,timeoutMs:remaining(),priority:context.cliPriority===true,readOnly});}
+function acquireQueuedOlt(id,readOnly=false){const context=current();return waitForOlt(id,{signal:context.controller.signal,timeoutMs:remaining(),priority:context.cliPriority===true,registration:context.cliRegistrationPriority===true,readOnly});}
 export function parallelStatus(id){return{readers:readers.get(id)||0,exclusive:busy.has(id),queued:waiting.get(id)?.length||0,pausedUntil:readCooldown.get(id)||0};}
 function parallelSafe(commands){
   return commands.every(command=>command==='enable'||command==='terminal length 0'||/^(?:show version-running|show vlan 100|show gpon onu by sn [A-Z0-9]{12}|show gpon onu detail-info gpon-onu_\d{1,2}\/\d{1,2}\/\d{1,2}:[1-9]\d{0,3}|show (?:running-config interface|onu running config|gpon remote-onu (?:ip-host|capability)|service-port interface) gpon-onu_\d{1,2}\/\d{1,2}\/\d{1,2}:[1-9]\d{0,3}|show onu-type gpon [A-Za-z0-9][A-Za-z0-9_.-]{0,63})$/.test(command));

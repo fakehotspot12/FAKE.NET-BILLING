@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { createHash } = require('crypto');
 const { spawnSync } = require('child_process');
-const { installFreshTemplate } = require('./ui-template');
+const { installFreshTemplate, patchResponsiveUi } = require('./ui-template');
 
 const uiBase = `http://127.0.0.1:${Number(process.env.GENIEACS_UI_PORT || 3001)}`;
 const nbiBase = `http://127.0.0.1:${Number(process.env.GENIEACS_NBI_PORT || 7557)}`;
@@ -18,7 +18,7 @@ const assetsDir = path.join(__dirname, 'virtual-parameters');
 // canonical scripts. Retain these when updating a bundle; unknown same-name
 // definitions belong to the owner, not to this installer.
 const managedVirtualParameterHistory = {
-  IPTR069: ['038c6def358e7374084fb335555fb03107a3aadd45909787ec8be34384f3c929', '297ea799e2bb4d896e671052a6b4b58fae0fa47fe4000fc67bd56d4e9559096f', '52c164501038186f5a4c4cd7cb7ca9fd3f735004070fb476f247ed02b6a8f00d', '80a317d81383a90798a7b74027d467b53a3fd0145af1b55312e059209fd4622c', '75df75617b5958c74c003cbc494af44f73ea8590bd3efe4de6ce7e8517b5e6d8'],
+  IPTR069: ['038c6def358e7374084fb335555fb03107a3aadd45909787ec8be34384f3c929', '297ea799e2bb4d896e671052a6b4b58fae0fa47fe4000fc67bd56d4e9559096f', '52c164501038186f5a4c4cd7cb7ca9fd3f735004070fb476f247ed02b6a8f00d', '80a317d81383a90798a7b74027d467b53a3fd0145af1b55312e059209fd4622c', '75df75617b5958c74c003cbc494af44f73ea8590bd3efe4de6ce7e8517b5e6d8', 'ca536a4ed7eb09cf9e00706389a12f71b26585234bbc0a2d476c7d48a72c3475'],
   LANActiveClients: ['4b864359160bb3d3637273620bf4c425e752a5e39ca517deda25df545e0eea7d', '7479ad46134e509059ad35bd2465c58be162e52d3116b3f12311f028005a4963', 'b4f8a8eff3995ceee145712c3f770403a5a9275cdf8d7f10f923f13dc87ad072'],
   LANClients: ['4b864359160bb3d3637273620bf4c425e752a5e39ca517deda25df545e0eea7d', '7479ad46134e509059ad35bd2465c58be162e52d3116b3f12311f028005a4963', 'b4f8a8eff3995ceee145712c3f770403a5a9275cdf8d7f10f923f13dc87ad072'],
   PonMac: ['35b25d3feaca7002b6056dffa8298bb58d0377e0353b779ad6f1e00af5a377fc', '6ebe0428e9054f977e82202bfc07a4e4cf31d29d3a8a7ced117763e45f93b932', '1e74f8198126adee0a46e47c596209565fa4e8a8467d23f86c1c2b274269d1e4'],
@@ -32,16 +32,16 @@ const managedVirtualParameterHistory = {
   gettemp: ['78b9f47763893aea157914ac71477001a1c45dfa580becf6373f085a455980dc', '80ca776b5a00b225fcc7b758cce7565e27494e5cb2c181740ea7ef2e1679588a', 'a1733c763be57c5b79d57a65c99d922ace80e29d39c56cda268733d27c917b2b', 'a2a601f00c719dd1d9e29aabb8dc92c6383929fd587f28bf714c0a97bca97d1d'],
   ip: ['94f0641814569d0f5ae2867b25a4003cdb595e7ababd7a301aa5ee8597cf2327', 'ab88110caec4c2fabdbaa460badf9dc11709706721cad565755267af2cb4a061', 'b2e10b5eebba5f117958ce1580d2a2d93baba99f0c84853bb4ce82d053e4dd4d'],
   pppoe: ['060497b397dc6546125955abd91b60253bad3a72ed6fd0e4d48657359368d9a6', '5b9c32023d093b793a6a1e6627413dcf08d36cd4210dd6c9a8fd889c3964594c', '7fb434233c58da007a9562df7c09bb475f842757046d0e9fbbf562fe622649f2'],
-  pppoeIP: ['3fd50df4f55eac724227c242c6829576c399559e7be95cd12be6c7b128145a5d', 'a967b4f47d77767d53b8ec73ef6a070ff5aca4dd74e3dbccedc4b1a372007846', 'e9feca6c76dfcd9ca68a8aac8122365550ea9664737f46979df33d79712550a6', '1eb537ecbc49b0f47548ca853dcb81acc480d6e773609e0ceaecda7027a34f1d'],
+  pppoeIP: ['3fd50df4f55eac724227c242c6829576c399559e7be95cd12be6c7b128145a5d', 'a967b4f47d77767d53b8ec73ef6a070ff5aca4dd74e3dbccedc4b1a372007846', 'e9feca6c76dfcd9ca68a8aac8122365550ea9664737f46979df33d79712550a6', '1eb537ecbc49b0f47548ca853dcb81acc480d6e773609e0ceaecda7027a34f1d', '99584784d269bf1c51b94f1b7955a81fe6430c1bf5afd71858b377f560a9d0cf'],
   pppoeMac: ['75a53286990d24fe5d6e516217927284bd5c1c9916baf60ab62167d36c94910b', 'a911d75f02b8b47da1f2a04b308442c1581d730cbe2efe7984262184b23ebf62', '18c41248532235a034ef766c71578f3e6b2d981b1df5c5383b4dc2c28e8a5f12'],
   pppoePassword: ['47351647f95afad9bb1ad5b8a38302d6da8d5e069f1e8035ecf0b718ea6a20af', 'bb990396f78c511c341185fa2255db29fa8a6a60dc1f28cd9272af1439a7ef86', 'f9c040126c2c0ec8fcba814b1e35706aff08bf599a5030829f74535b58a26c8c', '09edc3787424708fbdf597307477aee74afcfd70016654016976b067b8fef752'],
-  pppoeUsername: ['059bb01f256a5d8c63c1139422de8c038dbe9252fc4b12d53adaf60c08f0e339', '612818f5e17ba30a4f3f3d94b2a733411fe3763fc461fed39efad535cec7d281', '7dc644135a33e4985f9d5147373a66f251469667e022704ed5cf27291e4c7704', '889a8010462622f8ef9efa7f6d111ac31e94eedba27a2e959e212f13dab1b4aa'],
+  pppoeUsername: ['059bb01f256a5d8c63c1139422de8c038dbe9252fc4b12d53adaf60c08f0e339', '612818f5e17ba30a4f3f3d94b2a733411fe3763fc461fed39efad535cec7d281', '7dc644135a33e4985f9d5147373a66f251469667e022704ed5cf27291e4c7704', '889a8010462622f8ef9efa7f6d111ac31e94eedba27a2e959e212f13dab1b4aa', '070a7479d3ebf74a18050764b231d50e376132b71649c6b02ba6c6ff93af138b'],
   pppoeUsername2: ['060497b397dc6546125955abd91b60253bad3a72ed6fd0e4d48657359368d9a6', '5b9c32023d093b793a6a1e6627413dcf08d36cd4210dd6c9a8fd889c3964594c', '7fb434233c58da007a9562df7c09bb475f842757046d0e9fbbf562fe622649f2'],
   superAdmin: ['15b6a287075574e5abc811e10f6e0fe62e3a0de8e685e33db2f519415a24c178', '17fb732671152d7905e8dd5079b4d4991031525d592bce74b9738c308619bc9d', 'eaf246dd88db96acac824fa5dbd5a43783feec816a1c74ac3a16bea519b3c9f5'],
   superPassword: ['b246856f515032a699f114a34d6978cd3bf707ace696da2589c269b83669cc62', 'f3433f589a26e8cda9330b5f52e2a12de2572ba817e2416185826f196fb85da2', 'fed46466f67ae8c54b9c6b628f034c9db2463e2f352482911fb1b0e4cdd415dc'],
   userAdmin: ['892e64028a3a9522ee1200334e4f2e74987564a5720e38b5e43d483771a1cc2b', 'a3be399e80a61e64303aae3de35a5cca264c2ca4f3d4010dbafc352d4f93b12e', 'c77c0b1747a7421f963db0f0888718bb75108168cbca381b0380465d246de563'],
   userPassword: ['5e05c30f4e08ee78999e59812f4845f44417a8ad4b8e2c53f90a61bd0bcf2e75', '9cebd1701089a8fe234eca4c67d75178d09471619289d4c4c8c7ea7e5e9bbe2d', 'ccf38c5b32ee8501619112354be6ef377edb9f5e6a93b958a7b4a8b4df7b1612'],
-  wanVlan: ['3c41b2365df80affcc415af62574f71ccf77bf49e239b6839bea69b69a6e08da', '637cc93297677df9d8bb69324ec367af237eb5451d32578dc65bdc82d46750bf', '85e793e6829c092c2689e2ae85d3f8924ac7dc484607c45737b6574dacb40c0d'],
+  wanVlan: ['3c41b2365df80affcc415af62574f71ccf77bf49e239b6839bea69b69a6e08da', '637cc93297677df9d8bb69324ec367af237eb5451d32578dc65bdc82d46750bf', '85e793e6829c092c2689e2ae85d3f8924ac7dc484607c45737b6574dacb40c0d', 'a769462729b7a64e05c16f7c16e5e9a2dec5a461a62a92622ff0ec301f2c6fee'],
   wifiSsid24: ['7e20f1031480e02508e1530c357a4b1e34389ed47f7ad35ded22475b01c6d2e8', '522958c1d1f0f2373e15a23a707c7cb3d0c31b41e281468ea08f521a709535de'],
   wifiSsid5: ['36c7d92f0a09fc4756dd158e051430fc1d1985e48dea9cf3305c64c446270a71', 'a522121a9feffdc982db99ade478fe668afb399823104e6eb6191955d65cc708', '69c671a068d371cec2f5e2363fe1fd5b664d8c3b3c6f853487dcd1af044aca25']
 };
@@ -553,6 +553,8 @@ function patchGenieacsFirewallDropdownUi() {
         '/opt/genieacs/node_modules/genieacs/public'
       ];
   const options = ['High', 'Medium', 'Low', 'Disable', 'User-Defined'];
+  const styled = patchResponsiveUi(publicDirs.filter(directory => fs.existsSync(directory)), fs);
+  if (styled.length) process.stdout.write('Tata letak web GenieACS responsif diperbarui.\n');
   const targetPaths = [
     'InternetGatewayDevice.X_HW_Security.X_HW_FirewallLevel',
     'InternetGatewayDevice.X_HW_Security.FirewallLevel'
@@ -689,6 +691,21 @@ function hardenInformProvisionScript(script = '') {
       'const update = Date.now() - 86400000;'
     );
   }
+  // A reset/reboot invalidates the CPE credentials, not its entire cached model.
+  // Refresh only the CR leaves once after that event, then retain daily polling.
+  const credentialWrite = /declare\(\s*(["'])((?:InternetGatewayDevice|Device)\.ManagementServer\.ConnectionRequest(?:Username|Password))\1\s*,\s*\{\s*value\s*:\s*([^{};]+?)\s*\}\s*,\s*\{\s*value\s*:/g;
+  if (!hardened.includes('// FAKENET_CR_RESET_GUARD') && credentialWrite.test(hardened)) {
+    credentialWrite.lastIndex = 0;
+    hardened = hardened.replace(credentialWrite, (match, quote, name, timestamp) =>
+      `declare(${quote}${name}${quote}, {value: Math.max((${timestamp}), fakenetCrResetAt)}, {value:`);
+    hardened = [
+      '// FAKENET_CR_RESET_GUARD',
+      'const fakenetCrBoot = declare("Events.1_BOOT", {value: 1}).value;',
+      'const fakenetCrBootstrap = declare("Events.0_BOOTSTRAP", {value: 1}).value;',
+      'const fakenetCrResetAt = Math.max(Number(fakenetCrBoot && fakenetCrBoot[0]) || 0, Number(fakenetCrBootstrap && fakenetCrBootstrap[0]) || 0);',
+      hardened
+    ].join('\n');
+  }
   // The stock informTime is an offset within a day, serialized as a date in
   // 1970. Several ZTE/OEM firmwares reject that optional value with 9007,
   // rolling back the other management parameters in the same 9003 response.
@@ -735,7 +752,7 @@ async function hardenInformProvision() {
     headers: { 'Content-Type': 'application/javascript' },
     body: hardened
   });
-  process.stdout.write('Provision inform diamankan: refresh parameter manajemen dibatasi harian.\n');
+  process.stdout.write('Provision inform diamankan: refresh harian dan sinkron ulang kredensial setelah reset/reboot.\n');
   return true;
 }
 

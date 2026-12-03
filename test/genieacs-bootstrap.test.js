@@ -528,3 +528,12 @@ test('Inform repair handles stock single quotes and multiline CRLF without broad
 test('Inform-only installer mode repairs the live provision without changing presets, authentication or other scripts',async()=>{
  const f=fixture({existing:true,env:{GENIEACS_INFORM_GUARD_ONLY:'1'}});f.provisions.set('inform',{_id:'inform',script:stockInformScript()});await f.main();assert(!f.provisions.get('inform').script.includes('.PeriodicInformTime'));assert(f.calls.filter(row=>row.method!=='GET').every(row=>row.method==='PUT'&&row.pathname==='/provisions/inform'));assert.equal(f.provisions.size,1);assert.equal(f.presets.size,1);assert.equal(f.config.size,0);
 });
+test('reset/reboot refreshes only CR credentials past the last real GenieACS event, without clearing the model',()=>{
+ const f=fixture(),patched=f.hardenInformProvisionScript(stockInformScript()),now=Date.parse('2026-12-02T16:00:00Z'),boot=now-300000;
+ for(const events of [{boot,bootstrap:0},{boot:0,bootstrap:boot},{boot:0,bootstrap:0}]){
+  const writes=[];vm.runInNewContext(patched,{Date:{now:()=>now},declare(path,timestamps,values){if(path==='DeviceID.ID')return{value:['fixture-device-id']};if(path==='Events.1_BOOT')return{value:[events.boot]};if(path==='Events.0_BOOTSTRAP')return{value:[events.bootstrap]};if(values)writes.push({path,timestamps,values});return{};}});
+  for(const row of writes.filter(row=>/ConnectionRequest/.test(row.path)))assert.equal(row.timestamps.value,Math.max(now-86400000,events.boot,events.bootstrap));
+  for(const row of writes.filter(row=>/PeriodicInform/.test(row.path)))assert.equal(row.timestamps.value,now-86400000);
+ }
+ assert.equal(f.hardenInformProvisionScript(patched),patched);assert(!/\bclear\s*\(/.test(patched));assert(!patched.includes('Events.Bootstrap'));
+});

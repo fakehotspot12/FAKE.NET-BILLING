@@ -10,6 +10,7 @@ function summary(device){
  return{id:job.id,total:job.items.length,counts,active:job.status==='pending',updatedAt:job.updatedAt};
 }
 function enqueue(device,snapshot,actor){
+ if(require('./olt-acs-policy').newOnly(device))throw Error('Pencabutan massal dinonaktifkan selama migrasi modem baru');
  if(tr.managementEnabled(require('./olt-acs-policy').settings(device)))fail('Nonaktifkan IP Host otomatis dahulu');
  if(device.onuManagementCleanup?.status==='pending'&&device.onuManagementCleanup.connection===connection(device))return summary(device);
  const age=Date.now()-Date.parse(snapshot?.checkedAt||'');
@@ -23,7 +24,7 @@ function enqueue(device,snapshot,actor){
  const at=new Date().toISOString();device.onuManagementCleanup={id:crypto.randomUUID(),actorId:actor.id,connection:connection(device),status:items.length?'pending':'complete',items,createdAt:at,updatedAt:at};return summary(device);
 }
 function cancel(device){if(device.onuManagementCleanup?.status==='pending'){device.onuManagementCleanup.status='cancelled';device.onuManagementCleanup.updatedAt=new Date().toISOString();}}
-function pending(device){const job=device.onuManagementCleanup;return device.vendor==='zte'&&device.enabled&&device.cliEnabled&&job?.status==='pending'&&job.connection===connection(device)&&!tr.managementEnabled(require('./olt-acs-policy').settings(device));}
+function pending(device){const job=device.onuManagementCleanup;return !require('./olt-acs-policy').newOnly(device)&&device.vendor==='zte'&&device.enabled&&device.cliEnabled&&job?.status==='pending'&&job.connection===connection(device)&&!tr.managementEnabled(require('./olt-acs-policy').settings(device));}
 function record(device,id,item){
  const job=device.onuManagementCleanup;if(!pending(device)||job.id!==id)fail('Pekerjaan pencabutan berubah atau dibatalkan');
  const row=job.items.find(row=>row.serialNumber===item.serialNumber&&row.address===item.address);if(!row)fail('Target pencabutan sudah berubah');

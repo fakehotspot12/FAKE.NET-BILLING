@@ -133,6 +133,76 @@ test('Bridge stays off for restricted ZTE GPON models but remains available for 
   }
 });
 
+function ctcomCompatible(model='F609',link='X_CT-COM_WANGponLinkConfig') {
+ const writable=value=>({_value:value,_writable:true});
+ return {_id:'compatible-'+model,_deviceId:{_Manufacturer:'ZTGE',_ProductClass:model,_SerialNumber:'ZTGE11223344'},InternetGatewayDevice:{WANDevice:{1:{WANConnectionDevice:{
+  1:{[link]:{VLANIDMark:writable(101)},WANPPPConnection:{_writable:true,1:{_writable:true,Name:writable('Internet'),Username:writable('member'),ConnectionType:writable('IP_Routed'),'X_CT-COM_ServiceList':writable('INTERNET'),'X_CT-COM_LanInterface':writable('')}}},
+  2:{[link]:{VLANIDMark:writable(100)},WANIPConnection:{_writable:true,1:{_writable:true,Name:writable('Management'),ConnectionType:writable('IP_Routed'),'X_CT-COM_ServiceList':writable('TR069'),'X_CT-COM_LanInterface':writable('')}}}
+ }}}}};
+}
+test('compatible CT-COM F609/F660/F67x are not restricted by their borrowed ZTE model name',()=>{
+ for(const model of ['F609','ZXHN F609','F660','F670','F670L','F679L']) {
+  const device=ctcomCompatible(model),before=JSON.stringify(device),vendor=wan.detectWanVendor(device);
+  assert.equal(vendor.id,'zte-xpon',model);assert.equal(vendor.bridgeSupported,true,model);
+  const plan=wan.prepareWanProvision(device,{mode:'bridge',vlan:131,targetWan:'new',createWan:true,bindings:[]});
+  assert(plan.parameterValues.some(([name,value])=>name.endsWith('.X_CT-COM_WANGponLinkConfig.VLANIDMark')&&value===131));
+  assert(!plan.parameterValues.some(([name])=>name.includes('WANEponLinkConfig')));
+  assert(plan.parameterValues.some(([name,value])=>name.endsWith('.X_CT-COM_ServiceList')&&value==='OTHER'));
+  assert(!plan.parameterValues.some(([name])=>name.includes('.WANConnectionDevice.2.')));
+  assert.equal(JSON.stringify(device),before);
+ }
+});
+test('native ZTE WAN signatures take precedence over shared carrier link objects and cosmetic XPON labels',()=>{
+ for(const model of ['F609','F660','F670','F670L','F679L']){
+  const device=ctcomCompatible(model),n=device.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[1].WANPPPConnection[1];
+  n['X_ZTE-COM_VLANID']={_value:101,_writable:true};
+  device.InternetGatewayDevice.DeviceInfo={ModelName:{_value:model+' XPON'}};
+  const vendor=wan.detectWanVendor(device);assert.equal(vendor.id,'zte',model);assert.equal(vendor.bridgeSupported,false,model);
+ }
+});
+test('compatible bridge still requires native writable non-management VLAN, service, type and binding metadata',()=>{
+ for(const key of ['ConnectionType','X_CT-COM_ServiceList','X_CT-COM_LanInterface']){
+  const device=ctcomCompatible(),n=device.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[1].WANPPPConnection[1];
+  n[key]._writable=false;assert.equal(wan.detectWanVendor(device).bridgeSupported,false,key);
+ }
+ const managementOnly=ctcomCompatible();delete managementOnly.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[1];
+ assert.equal(wan.detectWanVendor(managementOnly).bridgeSupported,false);
+ const unsupported=ctcomCompatible();unsupported.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[1].WANPPPConnection[1].PossibleConnectionTypes={_value:'Unconfigured,IP_Routed'};
+ assert.equal(wan.detectWanVendor(unsupported).bridgeSupported,false);
+});
+test('compatible EPON retains its real link path and ambiguous GPON/EPON WAN creation fails closed',()=>{
+ const device=ctcomCompatible('F609','X_CT-COM_WANEponLinkConfig');
+ const plan=wan.prepareWanProvision(device,{mode:'bridge',vlan:131,targetWan:'new',createWan:true,bindings:[]});
+ assert(plan.parameterValues.some(([name])=>name.endsWith('.X_CT-COM_WANEponLinkConfig.VLANIDMark')));
+ const root=device.InternetGatewayDevice.WANDevice[1].WANConnectionDevice;
+ root[2]['X_CT-COM_WANGponLinkConfig']=root[2]['X_CT-COM_WANEponLinkConfig'];delete root[2]['X_CT-COM_WANEponLinkConfig'];
+ assert.throws(()=>wan.prepareWanProvision(device,{mode:'bridge',vlan:131,targetWan:'new',createWan:true,bindings:[]}),/GPON\/EPON/);
+});
+test('a Huawei with shared CT-COM carrier paths does not become a ZTE compatible device',()=>{
+ const device=ctcomCompatible('HG8145V5');device._deviceId._Manufacturer='Huawei';
+ assert.equal(wan.detectWanVendor(device).id,'huawei');
+});
+test('native ZTE VLANEnable follows the reported integer/boolean type without changing the management WAN',()=>{
+ for(const type of ['xsd:unsignedInt','xsd:int','xsd:boolean']){
+  const device=f670(),target=ppp+'1',n=device.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[1].WANPPPConnection[1];
+  n['X_ZTE-COM_VLANEnable']={_value:type==='xsd:boolean'?false:0,_type:type,_writable:true};
+  const plan=wan.prepareWanProvision(device,{targetWan:target,mode:'pppoe',vlan:101,username:'member',bindings:[]});
+  assert.deepEqual(plan.parameterValues.find(([name])=>name.endsWith('.X_ZTE-COM_VLANEnable')),[target+'.X_ZTE-COM_VLANEnable',type==='xsd:boolean'?true:1,type]);
+  assert(plan.parameterValues.findIndex(([name])=>name.endsWith('.X_ZTE-COM_VLANID'))<plan.parameterValues.findIndex(([name])=>name.endsWith('.X_ZTE-COM_VLANEnable')));
+  assert(!plan.parameterValues.some(([name])=>name.includes('.WANConnectionDevice.2.')));
+ }
+});
+test('new ZTE connections reuse one known VLANEnable type and reject ambiguous or unsupported schemas',()=>{
+ const device=f670(),n=device.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[1].WANPPPConnection[1];
+ n['X_ZTE-COM_VLANEnable']={_value:0,_type:'xsd:unsignedInt',_writable:true};
+ const plan=wan.prepareWanProvision(device,{targetWan:'new',createWan:true,mode:'pppoe',vlan:101,username:'member',password:'test-password',bindings:[]});
+ assert.equal(plan.parameterValues.find(([name])=>name.endsWith('.X_ZTE-COM_VLANEnable'))[2],'xsd:unsignedInt');
+ device.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[2].WANIPConnection[1]['X_ZTE-COM_VLANEnable']={_type:'xsd:boolean',_value:false};
+ assert.throws(()=>wan.prepareWanProvision(device,{targetWan:'new',createWan:true,mode:'pppoe',vlan:101,username:'member',password:'test-password',bindings:[]}),/Tipe tagging VLAN WAN belum pasti/);
+ n['X_ZTE-COM_VLANEnable']._type='xsd:string';
+ assert.throws(()=>wan.prepareWanProvision(device,{targetWan:ppp+'1',mode:'pppoe',vlan:101,username:'member',bindings:[]}),/belum didukung/);
+});
+
 // Match GenieACS's lazy wrappers: attributes not requested in timestamps are
 // absent, and inspecting a wrapper after declare() commits the pending batch.
 function readVirtual(name, leaves, options={}) {
@@ -179,6 +249,47 @@ test('PPPIP and username virtual reads do not mix a management address or requir
 });
 test('PPP password contract never treats a username virtual as a password',()=>{
  const cfg=genie.normalizeSettings({});assert(cfg.pppPasswordParameters.includes('VirtualParameters.pppoePassword'));assert(!cfg.pppPasswordParameters.some(p=>p.endsWith('pppoeUsername')||p.endsWith('.pppoe')||p.endsWith('pppoeUsername2')));
+});
+test('a connected OMCI combined-service PPP outranks an old Connecting Internet WAN without becoming writable',()=>{
+ const leaves={
+  [ppp+'1.Username']:{value:'old-account',writable:true},[ppp+'1.ConnectionStatus']:{value:'Connecting'},
+  [ppp+'1.X_ZTE-COM_VLANID']:{value:0},[ppp+'1.Name']:{value:'Internet'},
+  [ppp+'3.Username']:{value:'live-account',writable:true},[ppp+'3.ConnectionStatus']:{value:'Connected'},
+  [ppp+'3.Name']:{value:'omci_ipv4_pppoe_1'},[ppp+'3.X_ZTE-COM_ServiceList']:{value:'INTERNET_TR069_VoIP'},
+  [ppp+'3.X_ZTE-COM_VLANID']:{value:101}
+ };
+ const output=readVirtual('pppoeUsername',leaves);
+ assert.equal(output.result.value[0],'live-account');assert.equal(output.result.writable,false);assert.deepEqual(output.writes,[]);assert(output.commits<=2);
+ assert.throws(()=>evaluate('pppoeUsername',leaves,'replacement'),/belum pasti/);
+ leaves[ppp+'3.X_ZTE-COM_VLANID'].value=100;
+ assert.equal(readVirtual('pppoeUsername',leaves).result.value[0],'old-account');
+});
+test('a live combined OMCI WAN and another live Internet WAN cannot become a writable ambiguous username',()=>{
+ const leaves={
+  [ppp+'1.Username']:{value:'primary',writable:true},[ppp+'1.ConnectionStatus']:{value:'Connected'},
+  [ppp+'1.X_ZTE-COM_VLANID']:{value:101},[ppp+'3.Username']:{value:'second',writable:true},
+  [ppp+'3.ConnectionStatus']:{value:'Connected'},[ppp+'3.X_ZTE-COM_ServiceList']:{value:'INTERNET_TR069'},
+  [ppp+'3.X_ZTE-COM_VLANID']:{value:102}
+ };
+ assert.equal(readVirtual('pppoeUsername',leaves).result.writable,false);
+ assert.throws(()=>evaluate('pppoeUsername',leaves,'replacement'),/belum pasti/);
+});
+test('WAN IP and VLAN follow the live OMCI connection even when the virtual username still holds an old Connecting account',()=>{
+ const leaves={
+  'VirtualParameters.pppoeUsername':{value:'old-account'},
+  [ppp+'1.Username']:{value:'old-account'},[ppp+'1.ConnectionStatus']:{value:'Connecting'},
+  [ppp+'1.X_ZTE-COM_VLANID']:{value:0},[ppp+'1.ExternalIPAddress']:{value:'0.0.0.0'},
+  [ppp+'3.Username']:{value:'live-account'},[ppp+'3.ConnectionStatus']:{value:'Connected'},
+  [ppp+'3.X_ZTE-COM_ServiceList']:{value:'INTERNET_TR069_VoIP'},
+  [ppp+'3.X_ZTE-COM_VLANID']:{value:101},[ppp+'3.ExternalIPAddress']:{value:'192.0.2.101'}
+ };
+ for(const[name,expected]of[['pppoeIP','192.0.2.101'],['wanVlan','101']]){
+  const output=readVirtual(name,leaves);assert.equal(output.result.value[0],expected);assert.deepEqual(output.writes,[]);assert(output.commits<=1);
+ }
+ leaves[ppp+'3.X_ZTE-COM_VLANID'].value=0;
+ assert.equal(readVirtual('wanVlan',leaves).result.value[0],'0');
+ leaves[ppp+'3.X_ZTE-COM_ServiceList'].value='TR069';
+ assert.equal(readVirtual('pppoeIP',leaves).result.value[0],'');
 });
 test('installer cache backfill executes the same VP readers, preserves custom definitions and refuses native writes',()=>{
  const{evaluateCachedVirtualParameters}=require('../deploy/genieacs/bootstrap');const sources=['wanVlan','getSerialNumber','getdeviceuptime'].map(name=>({name,script:fs.readFileSync(path.join(__dirname,'../deploy/genieacs/virtual-parameters',name+'.js'),'utf8')}));

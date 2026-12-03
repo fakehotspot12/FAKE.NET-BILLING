@@ -51,10 +51,30 @@ test('unresolved native registrations and uncertain work on another PON retain a
  assert.equal((await registration.tick(f.data,{...f.options,persist:async()=>{throw Error('Must not mutate');}})).processed,0);assert.equal(f.model.registered,false);
  const state=await registration.readState(f.data,f.device,key,f.options),value={...registration.selection(f.device,state,key),serialNumber:f.model.onu.serialNumber,address:key+':1'};assert.throws(()=>registration.verifyStep([...registration.baseCommands(key).map(command=>({command,stdout:reply(command,f.model)})),{command:'show gpon onu by sn '+value.serialNumber,stdout:'gpon-onu_1/1/1:1\nOLT#'}],{phase:'register',device:f.device,state,value,commands:registration.phaseCommands({phase:'register',value})},registration.baseCommands(key).length,'OLT#'),/masih terdaftar di posisi 1\/1\/1:1/);
 });
-test('an automatic read-only queue timeout is retried after cooldown without becoming a permanent held registration',async()=>{
+test('fresh discovery on another PON is not blocked by a completed old registration held only at offline TR069',async()=>{
+ const f=await seeded(),serial=f.model.onu.serialNumber,oldAddress='1/1/11:5';
+ registration.record(f.device,{id:'old-management',ponKey:'1/1/11',address:oldAddress,serialNumber:serial,status:'held',message:'ONU belum online/working; perubahan TR069 ditahan',value:{ponKey:'1/1/11',address:oldAddress,serialNumber:serial}});
+ f.device.onuRegistrationJobs[0].updatedAt=new Date(Date.now()-120001).toISOString();
+ const plan=await registration.prepare(f.data,f.device,f.actor,{kind:'automation',ponKey:key,enabled:true},f.options);
+ registration.activate(f.data,f.device,f.actor,{token:plan.token,revision:plan.revision,confirmId:f.device.id,confirmTarget:key,confirmImpact:true});
+ const result=await registration.tick(f.data,{...f.options,persist:async(device,job)=>registration.record(device,job)});
+ assert.equal(result.processed,1);assert.equal(registration.jobs(f.device).at(-1).status,'verified');
+ assert.equal(registration.jobs(f.device)[0].address,oldAddress);assert.equal(registration.settings(f.device)[key].enabled,true);
+});
+test('relocation history requires exact previous identity and never resumes an in-flight former-PON job',async()=>{
+ for(const change of[job=>job.value.serialNumber='HWTC11223344',job=>job.address='1/1/12:5',job=>job.value.ponKey='1/1/12',job=>job.status='configuring',job=>job.value=undefined]){
+  const f=await seeded(),serial=f.model.onu.serialNumber,oldAddress='1/1/11:5';
+  registration.record(f.device,{id:'unsafe-old',ponKey:'1/1/11',address:oldAddress,serialNumber:serial,status:'held',message:'ONU belum online/working; perubahan TR069 ditahan',value:{ponKey:'1/1/11',address:oldAddress,serialNumber:serial}});
+  const job=f.device.onuRegistrationJobs[0];job.updatedAt=new Date(Date.now()-120001).toISOString();change(job);
+  const plan=await registration.prepare(f.data,f.device,f.actor,{kind:'automation',ponKey:key,enabled:true},f.options);
+  registration.activate(f.data,f.device,f.actor,{token:plan.token,revision:plan.revision,confirmId:f.device.id,confirmTarget:key,confirmImpact:true});
+  assert.equal((await registration.tick(f.data,{...f.options,persist:async()=>{throw Error('Must not mutate');}})).processed,0);assert.equal(f.model.registered,false);
+ }
+});
+test('an automatic read-only queue timeout resumes after backoff without becoming a permanent held registration',async t=>{
  const f=await seeded(),plan=await registration.prepare(f.data,f.device,f.actor,{kind:'automation',ponKey:key,enabled:true},f.options);registration.activate(f.data,f.device,f.actor,{token:plan.token,revision:plan.revision,confirmId:f.device.id,confirmTarget:key,confirmImpact:true});
- const held=await registration.processJob(f.data,f.device,f.actor,key,f.model.onu.serialNumber,{...f.options,automatic:true,transportOptions:{transports:{commands:async()=>{throw Error('Batas waktu antrean OLT tercapai.');}}},persist:async job=>registration.record(f.device,job)});assert.equal(held.status,'held');assert.equal(held.diagnostic.phase,'preflight');assert.equal(held.diagnostic.retryableRead,true);assert.equal(f.model.registered,false);
- f.device.onuRegistrationJobs[0].updatedAt=new Date(Date.now()-120001).toISOString();assert.equal((await registration.tick(f.data,{...f.options,persist:async(device,job)=>registration.record(device,job)})).processed,1);assert.equal(registration.jobs(f.device).at(-1).status,'verified');
+ const held=await registration.processJob(f.data,f.device,f.actor,key,f.model.onu.serialNumber,{...f.options,automatic:true,transportOptions:{transports:{commands:async()=>{throw Error('Batas waktu antrean OLT tercapai.');}}},persist:async job=>registration.record(f.device,job)});assert.equal(held.status,'retrying');assert.equal(held.diagnostic.phase,'preflight');assert.equal(held.diagnostic.retryableRead,true);assert.equal(f.model.registered,false);
+ let now=held.recovery.nextAt+1;t.mock.method(Date,'now',()=>now);const tick=()=>registration.tick(f.data,{...f.options,persist:async(device,job)=>registration.record(device,job)});assert.equal((await tick()).processed,1);assert.equal(registration.jobs(f.device).at(-1).status,'retrying');now=registration.jobs(f.device).at(-1).recovery.nextAt+1;assert.equal((await tick()).processed,1);assert.equal(registration.jobs(f.device).at(-1).status,'verified');
 });
 test('manual retry of an unsent registration never queries capabilities on an ONU address that was not created',async()=>{
  const f=await seeded();let rejected=false,invalidReads=0;const options={...f.options,transportOptions:{transports:{commands:async({commands})=>{
@@ -75,6 +95,29 @@ test('discovery yields to an active bridge editor without resetting the automati
  const options={...f.options,transportOptions:{transports:{commands:async({commands})=>{requests++;return response(commands,f.model);}}},persist:async(device,job)=>registration.record(device,job)};
  try{bridge.isBusy=id=>id===f.device.id;assert.deepEqual(await registration.tick(f.data,options),{processed:0});assert.equal(requests,0);assert.equal(registration.settings(f.device)[key].enabled,true);}finally{bridge.isBusy=original;}
  assert.equal((await registration.tick(f.data,options)).processed,1);assert.equal(registration.jobs(f.device).at(-1).status,'verified');
+});
+test('a trusted wake queues registration ahead of inventory instead of waiting another polling cycle',async()=>{
+ const f=await seeded(),[,context,transport]=await vendors.loadLibrary(),seen=[];
+ const prepared=await registration.prepare(f.data,f.device,f.actor,{kind:'automation',ponKey:key,enabled:true},f.options);
+ registration.activate(f.data,f.device,f.actor,{token:prepared.token,revision:prepared.revision,confirmId:f.device.id,confirmTarget:key,confirmImpact:true});
+ assert(transport.claimOlt(f.device.id));
+ const inventory=context.withContext(f.data,f.device,()=>transport.executeOltCommands({olt:vendors.legacyDevice(f.device),commands:['show version-running']}),{cliQueue:true,transports:{commands:async()=>{seen.push('inventory');return{success:true,outputs:[]};}}});
+ const task=registration.tick(f.data,{...f.options,wakeDeviceId:f.device.id,transportOptions:{transports:{commands:async({commands})=>{assert.equal(context.current().cliRegistrationPriority,true);seen.push('registration');return response(commands,f.model);}}},persist:async(device,job)=>registration.record(device,job)});
+ await new Promise(resolve=>setTimeout(resolve,15));assert.deepEqual(seen,[]);transport.releaseOlt(f.device.id);
+ const result=await task;await inventory;assert.equal(result.processed,1);assert.equal(seen[0],'registration');assert.equal(registration.jobs(f.device).at(-1).status,'verified');
+});
+test('ordinary polling yields to a busy transport and trusted wakes still yield to an open terminal',async t=>{
+ const f=await seeded(),[,,transport]=await vendors.loadLibrary(),terminal=require('../src/olt-terminal');let requests=0;
+ const plan=await registration.prepare(f.data,f.device,f.actor,{kind:'automation',ponKey:key,enabled:true},f.options);
+ registration.activate(f.data,f.device,f.actor,{token:plan.token,revision:plan.revision,confirmId:f.device.id,confirmTarget:key,confirmImpact:true});
+ const options={...f.options,transportOptions:{transports:{commands:async({commands})=>{requests++;return response(commands,f.model);}}},persist:async(device,job)=>registration.record(device,job)};
+ assert(transport.claimOlt(f.device.id));const terminalCheck=t.mock.method(terminal,'isOpen',id=>id===f.device.id);
+ try{
+  assert.deepEqual(await registration.tick(f.data,options),{processed:0});
+  assert.deepEqual(await registration.tick(f.data,{...options,wakeDeviceId:f.device.id}),{processed:0,waiting:true,deviceId:f.device.id});
+  assert.equal(requests,0);assert.equal(transport.parallelStatus(f.device.id).queued,0);assert(transport.isBusy(f.device.id));
+ }finally{terminalCheck.mock.restore();transport.releaseOlt(f.device.id);}
+ const result=await registration.tick(f.data,options);assert.equal(result.processed,1,result.message);assert.equal(registration.jobs(f.device).at(-1).status,'verified');
 });
 test('a trusted event can wake discovery after two seconds without repeating an existing registration or enabling a manual PON',async t=>{
  const f=await seeded(),plan=await registration.prepare(f.data,f.device,f.actor,{kind:'automation',ponKey:key,enabled:true},f.options);registration.activate(f.data,f.device,f.actor,{token:plan.token,revision:plan.revision,confirmId:f.device.id,confirmTarget:key,confirmImpact:true});let time=Date.now(),reads=0;const nativeNow=Date.now;t.mock.method(Date,'now',()=>time);

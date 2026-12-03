@@ -23,8 +23,7 @@ function hostView(state){
   const reserved=state.management.some(line=>new RegExp('^(?:ip-profile|wan-ip|ip-service-map) '+id+'(?: |$)').test(line)||!/^switchport-bind |^vlan-filter(?:-mode)? /.test(line)&&new RegExp('\\biphost '+id+'(?: |$)').test(line));
   const reportedOnly=!declared&&!reserved&&mirrored===null&&row.dhcp==='disable'&&row.configuredIp==='0.0.0.0'&&Boolean(row.ip&&row.ip!=='0.0.0.0');
   const managed=id<=tr.MANAGED_HOST_LIMIT,sourceReady=state.writeVerified!==false||state.manualWriteVerified===true;
-  const protectedVlan=filters.some(line=>/^vlan-filter iphost \d+ pri [0-7] vlan 100$/.test(line));
-  const protectedReason=!sourceReady?'Data OLT belum lengkap. Konfigurasi bisa dilihat, tetapi belum bisa diubah.':row.available===false?'Status IP Host belum lengkap; pembacaan tetap tersedia.':!managed?'IP Host di luar dua slot yang dikelola billing. Konfigurasinya tidak diubah.':protectedVlan?'IP Host VLAN 100 dilindungi; kelola melalui tab ACS/TR069.':ppp?.unsupported?'Format pengaturan PPPoE belum didukung.':ppp&&(!tag||filters.length!==1)?'VLAN PPPoE belum dapat dipastikan. Akun internet tidak diubah.':reserved?'IP Host masih digunakan WAN atau profil lanjutan.':unknown?'Parameter IP Host lanjutan belum didukung.':'';
+  const protectedReason=!sourceReady?'Data OLT belum lengkap. Konfigurasi bisa dilihat, tetapi belum bisa diubah.':row.available===false?'Status IP Host belum lengkap; pembacaan tetap tersedia.':!managed?'IP Host di luar dua slot yang dikelola billing. Konfigurasinya tidak diubah.':ppp?.unsupported?'Format pengaturan PPPoE belum didukung.':ppp&&(!tag||filters.length!==1)?'VLAN PPPoE belum dapat dipastikan. Akun internet tidak diubah.':reserved?'IP Host masih digunakan WAN atau profil lanjutan.':unknown?'Parameter IP Host lanjutan belum didukung.':'';
   const reportReason='IP dilaporkan ONU tanpa konfigurasi IP Host di OLT; tidak ada konfigurasi yang dapat dihapus.';
   const reason=protectedReason||(reportedOnly?reportReason:configured&&(!tag||filters.length!==1)?'Pemetaan VLAN IP Host belum tunggal.':'');
   const removable=declared&&!protectedReason,removeReason=protectedReason||(!declared?(reportedOnly?reportReason:'Tidak ada konfigurasi IP Host di OLT untuk dihapus.'):'');
@@ -112,7 +111,7 @@ function iphost(state,cat,input){
  if(input.operation==='remove'?!host.removable:!host.editable)fail(input.operation==='remove'?host.removeReason:host.reason);
  const own=state.management.filter(line=>new RegExp('^(?:ip-host |pppoe |vlan-filter(?:-mode)? iphost )'+id+'(?: |$)').test(line)),oldPpp=tr.pppoeConfig(own,id),desired=[],managementWrites=[],bindingAdd=[];
  const token=(value,label)=>{if(typeof value!=='string'||!/^[A-Za-z0-9_.@%+=:,/!#$*?-]{1,25}$/.test(value)||value.includes('?'))fail(label+' harus 1–25 karakter tanpa spasi atau pemisah perintah',400);return value;};
- let nextPpp,pppWrite;
+ let nextPpp,pppWrite,servicePolicy;
  if(input.operation==='remove'){if(!host.configured)fail('IP Host ini sudah kosong');}
  else{
   if(!['dhcp','static','pppoe'].includes(input.mode))fail('Pilih mode DHCP, Static atau PPPoE',400);
@@ -137,6 +136,7 @@ function iphost(state,cat,input){
    desired.push(tr.pppoeLine(nextPpp));
   }
   desired.push(`vlan-filter-mode iphost ${id} tag-filter vlan-filter untag-filter discard`,`vlan-filter iphost ${id} pri ${input.priority} vlan ${input.vlan}`);
+  if(input.vlan===100&&input.mode!=='pppoe'){servicePolicy=tr.managementService(state,id);desired.push(...servicePolicy.writes);}
  }
  const managementRemove=own.filter(line=>!desired.includes(line)),managementAdd=[...bindingAdd,...desired.filter(line=>!own.includes(line))];
  if(oldPpp&&!nextPpp)managementWrites.push('no pppoe '+id);
@@ -145,7 +145,7 @@ function iphost(state,cat,input){
  const resetHost=input.operation==='remove'||managementRemove.some(line=>/^ip-host \d+ (?:ip |primary-dns )/.test(line));
  if(resetHost&&own.some(line=>line.startsWith('ip-host ')))managementWrites.push('no ip-host '+id);
  managementWrites.push(...bindingAdd,...managementAdd.filter(line=>!/^pppoe |^switchport-bind /.test(line)&&(!resetHost||!/^ip-host /.test(line))),...(resetHost?desired.filter(line=>/^ip-host /.test(line)):[]),...(pppWrite?[pppWrite]:[]));
- return{kind:'iphost',input:{...input,id},interfaceRemove:[],interfaceAdd:[],interfaceWrites:[],managementRemove,managementAdd,managementWrites,impacts:[`IP Host ${id}${host.vlan?' / VLAN '+host.vlan:''}${host.mode==='pppoe'?' / PPPoE Internet':''}`]};
+ return{kind:'iphost',input:{...input,id},interfaceRemove:[],interfaceAdd:[],interfaceWrites:[],managementRemove,managementAdd,managementWrites,...(servicePolicy?{servicePolicy}:{}),impacts:[`IP Host ${id}${host.vlan?' / VLAN '+host.vlan:''}${host.mode==='pppoe'?' / PPPoE Internet':''}`,...(host.vlan===100||input.vlan===100?['Koneksi ACS dapat terputus jika modem belum memiliki jalur TR069 lain. VLAN transport tidak dihapus.']:[])]};
 }
 function build(state,cat,input){
  if(!input||typeof input!=='object'||Array.isArray(input))fail('Pengaturan ONU tidak valid',400);
@@ -211,7 +211,7 @@ async function read(data,device,actor,input,options={}){
 }
 
 async function prepare(data,device,actor,input,options={}){
- pnp.check(data,device,actor);throttle(device,actor,input);
+ pnp.checkOnu(data,device,actor);throttle(device,actor,input);
  return require('./olt-zte-registration').managementOperation(data,device,actor,async()=>{
   let loaded=await load(data,device,actor,input,options),native=build(loaded.state,loaded.catalogue,input.change);
   if(loaded.cached&&!native.interfaceWrites.length&&!native.managementWrites.length&&!native.managementRemove.length){
@@ -220,25 +220,59 @@ async function prepare(data,device,actor,input,options={}){
   }
   if(!native.interfaceWrites.length&&!native.managementWrites.length&&!native.managementRemove.length)return{alreadyConfigured:true,message:'Pengaturan sudah sesuai.',snapshot:publicState(loaded.state,device,loaded.catalogue)};
   for(const[token,row]of plans)if(row.expires<Date.now())plans.delete(token);while(plans.size>=64)plans.delete(plans.keys().next().value);
-  const token=crypto.randomBytes(24).toString('base64url');plans.set(token,{...loaded,native,deviceId:device.id,signature:pnp.signature(device),policy:hash(policy.get(device,loaded.value.serialNumber)),actorId:actor.id,expires:Date.now()+TTL});
+  const token=crypto.randomBytes(24).toString('base64url');plans.set(token,{...loaded,native,deviceId:device.id,signature:pnp.signature(device),policy:hash(policy.get(device,loaded.value.serialNumber)),policyValue:policy.get(device,loaded.value.serialNumber),actorId:actor.id,expires:Date.now()+TTL});
   return{token,revision:device.updatedAt||'',kind:native.kind,target:loaded.value,impacts:native.impacts,summary:native.kind==='services'?native.input:{id:native.input.id,operation:native.input.operation,mode:native.input.mode,vlan:native.input.vlan}};
  },{invalidate:false});
 }
+function rebaseChange(plan,state){
+ if(state.unit.address!==plan.value.address||state.unit.serialNumber!==plan.value.serialNumber||state.unit.type!==plan.value.type)fail('SN, posisi atau tipe ONU berubah. Baca ulang ONU.');
+ const desired={kind:plan.native.kind,...structuredClone(plan.native.input)};
+ if(plan.native.kind!=='services'){
+  if(desired.operation==='remove'&&tr.proof(state)!==tr.proof(plan.state))fail('Konfigurasi berubah sebelum penghapusan. Baca ulang dan konfirmasi kembali.');
+  if(desired.operation==='save'){
+   const before=hostView(plan.state).find(row=>row.id===desired.id),current=hostView(state).find(row=>row.id===desired.id);
+   if(!before||!current||before.configured!==current.configured)fail('IP Host telah ditambah atau dihapus pengguna lain. Baca ulang ONU.');
+   if(before.mode!==current.mode&&desired.mode===before.mode)fail('Mode IP Host telah berubah. Baca ulang ONU.');
+  }
+  return desired;
+ }
+ for(const key of['tcont','gems','services']){
+  const before=plan.state.unit[key],current=state.unit[key],next=desired[key];
+  const removed=before.filter(row=>!next.some(item=>item.id===row.id));
+  if(removed.length&&tr.proof(state)!==tr.proof(plan.state))fail('Topologi berubah sebelum penghapusan. Baca ulang dan konfirmasi kembali.');
+  const merged=current.filter(row=>!removed.some(item=>item.id===row.id)).map(row=>({...row}));
+  for(const row of next){const old=before.find(item=>item.id===row.id),actual=merged.find(item=>item.id===row.id);
+   if(!old){if(actual&&!same(actual,row))fail('ID layanan baru sudah digunakan pengguna lain. Baca ulang ONU.');if(!actual)merged.push(row);continue;}
+   if(same(old,row))continue;if(!actual)fail('Layanan sudah dihapus pengguna lain. Baca ulang ONU.');
+   for(const field of Object.keys(row))if(JSON.stringify(old[field])!==JSON.stringify(row[field]))actual[field]=row[field];
+  }
+  desired[key]=merged;
+ }
+ return desired;
+}
 async function execute(data,device,actor,input,options={}){
- pnp.check(data,device,actor);const plan=plans.get(input.token);
- if(!plan||plan.expires<Date.now()||plan.actorId!==actor.id||plan.deviceId!==device.id||plan.signature!==pnp.signature(device)||plan.policy!==hash(policy.get(device,plan.value.serialNumber))||input.revision!==(device.updatedAt||'')||input.confirmId!==device.id||input.confirmTarget!==plan.value.serialNumber||input.confirmImpact!==true)fail('Konfirmasi pengaturan ONU berubah atau kedaluwarsa');
+ pnp.checkOnu(data,device,actor);const plan=plans.get(input.token);
+ const effectivePolicy=plan&&policy.get(device,plan.value.serialNumber),policyFields=row=>({...row,services:undefined,updatedAt:undefined}),policyAccepted=plan&&(plan.policy===hash(effectivePolicy)||options.rebaseLatest===true&&plan.policyValue&&same(policyFields(plan.policyValue),policyFields(effectivePolicy)));
+ if(!plan||plan.expires<Date.now()||plan.actorId!==actor.id||plan.deviceId!==device.id||plan.signature!==pnp.signature(device)||!policyAccepted||input.revision!==(device.updatedAt||'')||input.confirmId!==device.id||input.confirmTarget!==plan.value.serialNumber||input.confirmImpact!==true)fail('Konfirmasi pengaturan ONU berubah atau kedaluwarsa');
  if(plan.used)fail('Permintaan sudah diproses. Baca ulang hasilnya.');
  if(typeof options.beforeSend!=='function'||typeof options.afterSend!=='function')fail('Audit pengaturan ONU wajib tersedia');
  if(process.env.MIGRATION_MODE==='1'&&options.explicitDevAccess!==true)fail('Akses perubahan perangkat Dev belum diizinkan');
  return require('./olt-zte-registration').managementOperation(data,device,actor,async()=>{
   plan.used=true;require('./olt-zte-view').invalidate(device);
-  const [,context,transport]=await vendors.loadLibrary(),spec={phase:'settings-onu',device,...plan};let raw,admissionError;
-  try{raw=await context.withContext(data,device,()=>{context.authorizeRegistrationOperation(spec);return transport.executeOltCommands({olt:vendors.legacyDevice(device),password:context.decryptSecret(device.cliPasswordEnc),commands:writeCommands(spec),timeoutMs:22000});},{...(options.transportOptions||{}),beforeCliSession:async()=>{try{if(plan.expires<Date.now())fail('Rencana pengaturan ONU kedaluwarsa');pnp.check(data,device,actor);await options.beforeSend({...plan.value,kind:plan.native.kind});}catch(error){admissionError=error;throw error;}},allowZteDevRead:options.explicitDevAccess===true,registrationActionAllowed:true,explicitDevRegistrationAction:options.explicitDevAccess===true,cliQueue:true,timeoutMs:24000});}catch{if(admissionError)throw admissionError;raw={success:false,submitted:null};}
+  const [,context,transport]=await vendors.loadLibrary();let spec={phase:'settings-onu',device,...plan};
+  if(options.rebaseLatest===true){
+   const fresh=await context.withContext(data,device,()=>transport.executeOltCommands({olt:vendors.legacyDevice(device),password:context.decryptSecret(device.cliPasswordEnc),commands:readCommands(plan.value),timeoutMs:17000}),{...(options.transportOptions||{}),allowZteDevRead:options.explicitDevAccess===true,cliQueue:true,timeoutMs:18000});
+   if(!fresh.success)fail('Pembacaan terbaru ONU belum lengkap. Tidak ada perubahan dikirim.',503);
+   const state=inspectManual(fresh,plan.value),cat=profiles.parseCatalogue({success:true,outputs:fresh.outputs.filter(row=>profileCommands.includes(row.command))}),native=build(state,cat,rebaseChange(plan,state));
+   spec={...spec,state,catalogue:cat,native};
+  }
+  let raw,admissionError;
+  try{raw=await context.withContext(data,device,()=>{context.authorizeRegistrationOperation(spec);return transport.executeOltCommands({olt:vendors.legacyDevice(device),password:context.decryptSecret(device.cliPasswordEnc),commands:writeCommands(spec),timeoutMs:22000});},{...(options.transportOptions||{}),beforeCliSession:async()=>{try{if(plan.expires<Date.now())fail('Rencana pengaturan ONU kedaluwarsa');pnp.checkOnu(data,device,actor);await options.beforeSend({...plan.value,kind:plan.native.kind});}catch(error){admissionError=error;throw error;}},allowZteDevRead:options.explicitDevAccess===true,registrationActionAllowed:true,explicitDevRegistrationAction:options.explicitDevAccess===true,cliQueue:true,timeoutMs:24000});}catch{if(admissionError)throw admissionError;raw={success:false,submitted:null};}
   let actual;try{if(raw.success)actual=verifyResult(raw,spec);}catch{}
   states.delete(stateKey(device,plan.value));require('./olt-zte-view').invalidate(device);const verified=Boolean(actual),submitted=raw.submitted===true,uncertain=raw.submitted==null||submitted&&!verified;
   const output={verified,submitted,uncertain,message:verified?'Pengaturan tersimpan dan dibaca ulang dari ONU.':uncertain?'Hasil belum pasti. Baca ulang ONU sebelum mencoba lagi.':'Perubahan belum diterapkan. Baca ulang ONU.'};
-  if(actual){remember(device,plan.value,actual,plan.catalogue);output.snapshot=publicState(actual,device,plan.catalogue);}
+  if(actual){remember(device,plan.value,actual,spec.catalogue);output.snapshot=publicState(actual,device,spec.catalogue);if(spec.native.servicePolicy)output.servicePolicy=tr.serviceResult(actual,spec.native.servicePolicy);}
   try{await options.afterSend(output,{...plan.value,kind:plan.native.kind});}catch{output.persistenceWarning=true;output.message+=' Audit hasil belum tersimpan.';}return output;
  });
 }
-module.exports={hostView,publicState,build,writeCommands,authorize,verifyStep,verifyResult,read,prepare,execute};
+module.exports={hostView,publicState,build,writeCommands,authorize,verifyStep,verifyResult,read,prepare,execute,rebaseChange};

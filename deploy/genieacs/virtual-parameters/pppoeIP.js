@@ -27,10 +27,15 @@ function validIp(value) {
 const preferred = clean(values.get("VirtualParameters.pppoeUsername")), bases = [];
 for (const [path, value] of values) if (/\.Username$/.test(path) && !path.startsWith("VirtualParameters.")) {
   const base = path.replace(/\.Username$/, "");
-  bases.push({base, username: clean(value), connected: /^(?:connected|up)$/i.test(clean(values.get(base + ".ConnectionStatus")))});
+  const services = metadata.filter(key => key !== "ConnectionStatus").map(key => clean(values.get(base + "." + key))).join(" ");
+  const management = /tr[-_ ]?069|cwmp|acs|management/i.test(services) && !/internet/i.test(services);
+  bases.push({base, username: clean(value), connected: !management && /^(?:connected|up)$/i.test(clean(values.get(base + ".ConnectionStatus")))});
 }
 const matching = preferred ? bases.filter(row => row.username === preferred) : [];
-const selected = matching.length ? matching : bases.filter(row => row.connected);
+const connectedMatching = matching.filter(row => row.connected);
+const connected = bases.filter(row => row.connected);
+// A cached virtual username can lag behind the WAN read in the same session.
+const selected = connectedMatching.length ? connectedMatching : connected.length ? connected : matching;
 const ips = [...new Set(selected.map(row => validIp(values.get(row.base + ".ExternalIPAddress") ?? values.get(row.base + ".IPCP.LocalIPAddress"))).filter(Boolean))];
 let result = ips.length === 1 ? ips[0] : "";
 if (!selected.length) {

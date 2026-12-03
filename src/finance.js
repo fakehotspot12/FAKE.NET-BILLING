@@ -998,6 +998,7 @@ function upsertMonthlyEarning(data, incoming) {
 }
 
 function generateInvoices(data, period = currentPeriod(), options = {}) {
+  if (data.settings?.billing?.migrationHold === true) return [];
   const selectedPeriod = normalizePeriod(period);
   const shouldGenerateCustomerInvoice = typeof options.shouldGenerateCustomerInvoice === 'function'
     ? options.shouldGenerateCustomerInvoice
@@ -1282,6 +1283,9 @@ function upsertInvoices(data, incomingInvoices) {
 }
 
 function markInvoicePaid(data, invoiceId, payload = {}) {
+  if (data.settings?.billing?.migrationHold === true) {
+    throw new Error('Penagihan ditahan selama pelengkapan data migrasi');
+  }
   const invoice = data.invoices.find((item) => item.id === invoiceId);
   if (!invoice) {
     return null;

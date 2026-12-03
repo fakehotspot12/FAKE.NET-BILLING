@@ -436,6 +436,28 @@ polling background atau memakai SNMP SET.
 
 ## Monitoring OLT CDATA
 
+### Otomasi VLAN 100 Dan ACS
+
+Pada OLT ZTE yang mendukungnya, **Pengaturan ACS** menyediakan satu ceklis
+**Huawei/FiberHome: VLAN 100 + ACS otomatis untuk ONU baru**. Defaultnya tidak
+dicentang pada instalasi baru. Kebijakan yang sudah disimpan mengikuti pengaturan
+server tersebut; paket pembaruan tidak mengaktifkannya untuk server lain.
+
+Saat diaktifkan, identitas dan dukungan modem diperiksa sebelum konfigurasi
+dikirim. Kebijakan ini berlaku untuk registrasi baru setelah aktivasi, bukan
+perubahan massal ONU existing. Pengiriman URL ACS tetap dapat diatur terpisah.
+
+Daftar ONU mendukung ceklis lintas halaman dan hasil pencarian. Batch dibatasi
+32 perangkat: reboot hanya untuk ONU online dan hapus untuk ONU offline yang
+mendukung aksi tersebut. Konfirmasi menampilkan perangkat yang dituju, lalu
+perintah diproses satu per satu. Jika hasil belum pasti, periksa perangkat
+sebelum mengulang; riwayat pelanggan dan transaksi tidak ikut dihapus.
+
+Pembacaan GenieACS/OLT memakai cache terbatas. Aksi tulis tetap memeriksa izin,
+NAS dan identitas perangkat. Pembaruan sumber aplikasi tidak menyalin data
+pelanggan, status penahanan migrasi, kredensial atau konfigurasi web ACS dari
+server lain. Definisi ACS kustom tetap dilindungi oleh pemeriksaan aset kelolaan.
+
 ### Respons Dan Cache
 
 Daftar ONU seluruh vendor menggunakan snapshot bersama di memori/Redis, dengan

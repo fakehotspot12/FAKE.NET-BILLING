@@ -2,6 +2,13 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs');
 const bandwidth=require('../src/olt-zte-bandwidth'),pnp=require('../src/olt-zte-pnp'),vendors=require('../src/olt-vendors');
 const{fixture,model,input,reply,response}=require('./helpers/olt-bandwidth-fixture');
+test('queued bandwidth saves reread current allocation and preserve VLANs with last valid profile selection',async()=>{
+ const{data,device,actor}=fixture(),state=model(),actors=[{...actor,id:'bw-queue-a'},{...actor,id:'bw-queue-b'}];data.users.push(...actors);const audit=[];
+ const options={rebaseLatest:true,transportOptions:{transports:{commands:async({commands})=>response(commands,state)}},beforeSend:async value=>audit.push(value.policies[0].kbps),afterSend:async()=>{}};
+ const plans=[];for(let i=0;i<2;i++)plans.push(await bandwidth.prepare(data,device,actors[i],input(state.onu,i?60000:120000),options));const original=structuredClone(state.onu.services);
+ for(let i=0;i<2;i++){const plan=plans[i],result=await bandwidth.execute(data,device,actors[i],{token:plan.token,revision:plan.revision,confirmId:device.id,confirmTarget:state.onu.serialNumber,confirmImpact:true},options);assert(result.verified,result.message);}
+ assert.equal(state.onu.tcont[0].profile,'FB-BE60-UP');assert.equal(state.onu.gems[0].downstream,'FB-BE60-DOWN');assert.deepEqual(state.onu.services,original);assert.deepEqual(audit,[120000,60000]);
+});
 test('auto policy uses numeric Type 4 and SIR 0, not aliases, fixed reservation or rounded 60M labels',()=>{
  const state=model(),before=structuredClone(state),policy=bandwidth.policy(state.catalogue);assert.equal(policy.maxOnus,128);assert.equal(policy.profiles[0].name,'FB-BE60-UP');assert.equal(policy.profiles[0].maximum,60000);assert.equal(policy.profiles[0].fixed,0);assert.equal(policy.profiles[0].assured,0);assert.equal(policy.profiles[1].sir,0);assert.deepEqual(state,before);
  for(const kbps of[0,50000,60001,60000.1,'60000',120001,Infinity])assert.throws(()=>bandwidth.policy(state.catalogue,kbps));
@@ -49,7 +56,7 @@ test('prepared action requires matching actor/revision/impact and is audited wit
  const result=await bandwidth.execute(data,device,actor,confirmation,options);assert(result.uncertain);assert(!result.verified);assert.equal(writes,1);assert.equal(audits,2);assert.deepEqual(await bandwidth.execute(data,device,actor,confirmation,options),result);assert.equal(writes,1);assert.deepEqual(data,before);
 });
 test('bandwidth endpoint is role/NAS/CSRF bounded and included in installer/updater without a new worker',()=>{
- const server=fs.readFileSync(require.resolve('../src/server.js'),'utf8'),part=server.slice(server.indexOf('const oltZteBandwidth='),server.indexOf('const oltZtePnp='));for(const text of["requirePermission(req,res,'olt:pnp:manage')",'scopedDevices','readBody(req,4096)','beforeSend:','afterSend:','pnp.signature(latest)'])assert(part.includes(text));
+ const server=fs.readFileSync(require.resolve('../src/server.js'),'utf8'),part=server.slice(server.indexOf('const oltZteBandwidth='),server.indexOf('const oltZtePnp='));for(const text of["requireAnyPermission(req,res,['olt:onu:configure','olt:pnp:manage'])",'scopedDevices','readBody(req,4096)','beforeSend:','afterSend:','pnp.signature(latest)'])assert(part.includes(text));
  for(const file of['../install.sh','../deploy/bin/fakenet-billing-update'])assert(require('./helpers/install-payload').payloadSource(file.replace(/^\.\.\//,'')).includes('src/olt-zte-bandwidth.js'));
 });
 

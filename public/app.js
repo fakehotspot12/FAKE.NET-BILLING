@@ -26861,15 +26861,15 @@ async function renderPartnerReport(kind = 'report', options = {}) {
 let oltUiLoadPromise = null;
 async function renderMonitoringOlt(mode = 'olt') {
   const currentView=mode==='tickets'?'monitoringTickets':'monitoringOlt';
-  if (!window.FakenetOltUI || !window.FakenetTicketContext || !window.FakenetOltRegistration || !window.FakenetOltCatalogue || !window.FakenetOltBridge || !window.FakenetOltBandwidth || !window.FakenetOltSettings || !window.FakenetOltOnuSettings) {
+  if (!window.FakenetOltUI || !window.FakenetOltBatch || !window.FakenetTicketContext || !window.FakenetOltRegistration || !window.FakenetOltCatalogue || !window.FakenetOltBridge || !window.FakenetOltBandwidth || !window.FakenetOltSettings || !window.FakenetOltOnuSettings) {
     if (!oltUiLoadPromise) oltUiLoadPromise = (async () => {
-      const version = 'olt-ticket-cleanup-20261201';
+      const version = 'olt-one-management-check-20261203';
       for (const path of ['/olt.css', '/ticket-context.css']) {
         const href = path + '?ui=' + version;
         if (document.querySelector(`link[href="${href}"]`)) continue;
         const style = document.createElement('link'); style.rel = 'stylesheet'; style.href = href; document.head.appendChild(style);
       }
-      for (const [path, loaded] of [['/ticket-context.js', 'FakenetTicketContext'], ['/olt-catalogue.js', 'FakenetOltCatalogue'], ['/olt-registration.js', 'FakenetOltRegistration'], ['/olt-bridge.js', 'FakenetOltBridge'], ['/olt-bandwidth.js', 'FakenetOltBandwidth'], ['/olt-acs.js', 'FakenetOltAcs'], ['/olt-settings.js', 'FakenetOltSettings'], ['/olt-onu-settings.js', 'FakenetOltOnuSettings'], ['/olt.js', 'FakenetOltUI']]) {
+      for (const [path, loaded] of [['/ticket-context.js', 'FakenetTicketContext'], ['/olt-catalogue.js', 'FakenetOltCatalogue'], ['/olt-registration.js', 'FakenetOltRegistration'], ['/olt-bridge.js', 'FakenetOltBridge'], ['/olt-bandwidth.js', 'FakenetOltBandwidth'], ['/olt-acs.js', 'FakenetOltAcs'], ['/olt-settings.js', 'FakenetOltSettings'], ['/olt-onu-settings.js', 'FakenetOltOnuSettings'], ['/olt-batch.js', 'FakenetOltBatch'], ['/olt.js', 'FakenetOltUI']]) {
         if (window[loaded]) continue;
         await new Promise((resolve, reject) => {
           const script = document.createElement('script'); script.src = path + '?ui=' + version;

@@ -2,7 +2,7 @@
 (() => {
   'use strict';
   const rateLabel=p=>p.downloadKbps&&p.downloadKbps!==p.kbps?`Upload ${p.kbps/1000} / Download ${p.downloadKbps/1000} Mbps`:`${p.kbps/1000} Mbps`;
-  const jobLabels={preparing:'Menyiapkan profil',relocating:'Memindahkan PON',registering:'Mendaftarkan SN',registered:'SN terdaftar',configuring:'Menerapkan VLAN',checking:'Memeriksa hasil',verified:'Berhasil',held:'Perlu diperiksa'};
+  const jobLabels={preparing:'Menyiapkan profil',relocating:'Memindahkan PON',registering:'Mendaftarkan SN',registered:'SN terdaftar',configuring:'Menerapkan VLAN',checking:'Memeriksa hasil',retrying:'Menunggu koneksi',verified:'Berhasil',held:'Perlu diperiksa'};
   async function open(ctx){
     const{row,owner,openForm,esc,glyph,options,active,time}=ctx,base='/api/monitoring/olt/'+encodeURIComponent(row.id),initial=await owner.api(base+'/onu-pnp');if(!active())return;
     let state=initial.state,drafts=initial.presets||{},catalogue={profiles:[],vlans:[]},catalogueLoaded=false,automation={},jobs=[],mode='new',busy=false,reading=false,closed=false,submitted=false,resuming=false,timer,searchTimer,listToken=0,lastRead=0,plan=null,manualPlan=null,selected=null;

@@ -17,6 +17,7 @@ export async function withContext(data,device,operation,options={}){
   context.bridgeActionAllowed=options.bridgeActionAllowed===true;context.explicitDevBridgeAction=options.explicitDevBridgeAction===true;context.bridgeGrant=null;
   context.hsgqActionAllowed=options.hsgqActionAllowed===true;context.hsgqGrant=null;
   context.zteOnuActionAllowed=options.zteOnuActionAllowed===true;context.zteOnuGrant=null;context.cliPriority=interactive;
+  context.cliRegistrationPriority=device.vendor==='zte'&&options.cliRegistrationPriority===true;
   context.cliQueue=device.vendor==='hsgq'||options.cliQueue===true&&device.vendor==='zte';
   context.localZteReads=device.vendor==='zte'&&options.localZteReads===true;
   const timer=setTimeout(()=>context.controller.abort(),context.deadline-Date.now());

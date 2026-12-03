@@ -46,7 +46,8 @@ function unique(rows) {
 const internet = rows.filter(row => !row.management && !row.bridge);
 const matches = selectedUsername ? internet.filter(row => row.username === selectedUsername) : [];
 const connected = internet.filter(row => row.connected && row.ppp);
-let result = matches.length ? unique(matches) : connected.length ? unique(connected) : unique(internet.filter(row => row.ppp));
+const connectedMatches = matches.filter(row => row.connected);
+let result = connectedMatches.length ? unique(connectedMatches) : connected.length ? unique(connected) : matches.length ? unique(matches) : unique(internet.filter(row => row.ppp));
 if (!result && !matches.length && !connected.length) result = unique(internet.filter(row => row.connected));
 // TR-181 follows the selected PPP interface's actual LowerLayers chain.
 if (!rows.length) {

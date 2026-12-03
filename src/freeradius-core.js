@@ -7,6 +7,13 @@ function text(value) {
   return String(value || '').trim();
 }
 
+function usernameKey(data, value) {
+  const username = String(value ?? '');
+  return data?.settings?.radius?.preserveRouterIdentity === true
+    ? username
+    : username.trim().toLowerCase();
+}
+
 function numberValue(value, fallback = 0) {
   if (value === null || value === undefined || value === '') return fallback;
   const number = Number(value);
@@ -109,8 +116,11 @@ function radiusUserServiceType(data = {}, input = {}, current = {}) {
   return normalizeServiceType(input.serviceType || current.serviceType);
 }
 
-function radiusUserPassword(username, password, serviceType) {
-  return serviceType === 'hotspot' ? text(username) : text(password);
+function radiusUserPassword(data, username, password, serviceType) {
+  if (serviceType === 'hotspot') return text(username);
+  return data.settings?.radius?.preserveRouterIdentity === true
+    ? String(password ?? '')
+    : text(password);
 }
 
 function profileGroupName(profile = {}) {
@@ -481,7 +491,7 @@ function publicRadiusUser(data, user = {}) {
   return {
     ...user,
     serviceType,
-    password: radiusUserPassword(user.username, user.password, serviceType),
+    password: radiusUserPassword(data, user.username, user.password, serviceType),
     profileName: profile.name || '',
     nasName: nas.name || '',
     nasAddress: nas.address || '',
@@ -621,20 +631,23 @@ function deleteProfile(data, id) {
 
 function addRadiusUser(data, input, actor) {
   ensureArrays(data);
-  const username = text(input.username);
-  if (!username) throw new Error('Username Radius wajib diisi');
-  const exists = data.radiusUsers.some((user) => user.username.toLowerCase() === username.toLowerCase());
+  const serviceType = radiusUserServiceType(data, input);
+  const preserveIdentity = serviceType === 'pppoe' && data.settings?.radius?.preserveRouterIdentity === true;
+  const username = preserveIdentity ? String(input.username ?? '') : text(input.username);
+  if (!text(username)) throw new Error('Username Radius wajib diisi');
+  const exists = data.radiusUsers.some((user) => preserveIdentity
+    ? usernameKey(data, user.username) === usernameKey(data, username)
+    : user.username.toLowerCase() === username.toLowerCase());
   if (exists) throw new Error('Username Radius sudah ada');
   const now = new Date().toISOString();
   const paymentStatus = normalizePaymentStatus(input.paymentStatus);
-  const serviceType = radiusUserServiceType(data, input);
   const status = normalizeStatus(input.status);
   const isolated = status === 'isolated';
   const terminated = status === 'terminated';
   const item = {
     id: createId('rus'),
     username,
-    password: radiusUserPassword(username, input.password, serviceType),
+    password: radiusUserPassword(data, username, input.password, serviceType),
     serviceType,
     accessType: text(input.accessType || input.type || (serviceType === 'hotspot' ? 'Hotspot' : 'PPPoE')),
     serviceName: text(input.serviceName || input.service),
@@ -681,13 +694,22 @@ function updateRadiusUser(data, id, input, actor) {
   ensureArrays(data);
   const item = data.radiusUsers.find((user) => user.id === id);
   if (!item) throw new Error('User Radius tidak ditemukan');
-  const username = text(input.username) || item.username;
-  const exists = data.radiusUsers.some((user) => user.id !== id && user.username.toLowerCase() === username.toLowerCase());
-  if (exists) throw new Error('Username Radius sudah ada');
   const serviceType = radiusUserServiceType(data, input, item);
+  const preserveIdentity = serviceType === 'pppoe' && data.settings?.radius?.preserveRouterIdentity === true;
+  const username = preserveIdentity
+    ? (Object.prototype.hasOwnProperty.call(input, 'username') ? String(input.username ?? '') : item.username)
+    : text(input.username) || item.username;
+  if (preserveIdentity && !text(username)) throw new Error('Username Radius wajib diisi');
+  const exists = data.radiusUsers.some((user) => user.id !== id && (preserveIdentity
+    ? usernameKey(data, user.username) === usernameKey(data, username)
+    : user.username.toLowerCase() === username.toLowerCase()));
+  if (exists) throw new Error('Username Radius sudah ada');
   item.username = username;
-  if (serviceType === 'hotspot' || text(input.password)) {
-    item.password = radiusUserPassword(username, input.password || item.password, serviceType);
+  if (serviceType === 'hotspot' || (preserveIdentity
+    ? Object.prototype.hasOwnProperty.call(input, 'password')
+    : text(input.password))) {
+    const password = preserveIdentity ? input.password : input.password || item.password;
+    item.password = radiusUserPassword(data, username, password, serviceType);
   }
   item.serviceType = serviceType;
   item.accessType = text(input.accessType || input.type || item.accessType || (item.serviceType === 'hotspot' ? 'Hotspot' : 'PPPoE'));
@@ -893,7 +915,7 @@ function freeradiusRows(data) {
       username: user.username,
       attribute: 'Cleartext-Password',
       op: ':=',
-      value: radiusUserPassword(user.username, user.password, serviceType)
+      value: radiusUserPassword(data, user.username, user.password, serviceType)
     });
     if (restrictedAccess) {
       if (rejectRestrictedAccess) {
@@ -1012,5 +1034,6 @@ module.exports = {
   radiusNasEntries,
   updateNas,
   updateProfile,
-  updateRadiusUser
+  updateRadiusUser,
+  usernameKey
 };

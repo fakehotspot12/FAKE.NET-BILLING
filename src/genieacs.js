@@ -4,6 +4,9 @@ const genieAcsWan = require('./genieacs-wan');
 const genieAcsWifi = require('./genieacs-wifi');
 const networkIdentity = require('./network-identity');
 const crypto = require('node:crypto');
+const { AsyncLocalStorage } = require('node:async_hooks');
+const requestAuthorization = new AsyncLocalStorage();
+const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:7557';
 const HTTP_TIMEOUT_MS = Math.max(3000, Number(process.env.GENIEACS_HTTP_TIMEOUT_MS || 10000) || 10000);
@@ -482,12 +485,14 @@ function projectionChunks(projection = '', maxChars = DEVICE_PROJECTION_MAX_CHAR
   return chunks;
 }
 
-function mergeProjectedValue(target, source) {
+function mergeProjectedValue(target, source, depth = 0) {
+  if (depth > 64) throw new Error('Struktur respons GenieACS terlalu dalam');
   if (!source || typeof source !== 'object' || Array.isArray(source)) return cloneJson(source);
   const next = target && typeof target === 'object' && !Array.isArray(target) ? target : {};
   for (const [key, value] of Object.entries(source)) {
+    if (['__proto__', 'prototype', 'constructor'].includes(key)) continue;
     if (value && typeof value === 'object' && !Array.isArray(value)) {
-      next[key] = mergeProjectedValue(next[key], value);
+      next[key] = mergeProjectedValue(Object.hasOwn(next, key) ? next[key] : undefined, value, depth + 1);
     } else {
       next[key] = cloneJson(value);
     }
@@ -619,6 +624,11 @@ async function requestJson(settings = {}, pathname, options = {}) {
   if (!configured(cfg)) {
     throw new Error('GenieACS belum aktif atau base URL belum diisi');
   }
+  if (!['GET', 'HEAD'].includes(String(options.method || 'GET').toUpperCase())) {
+    await requestAuthorization.getStore()?.(cfg, pathname);
+  }
+  const maxResponseBytes = Number.isFinite(options.maxResponseBytes) && options.maxResponseBytes > 0
+    ? Math.min(MAX_RESPONSE_BYTES, options.maxResponseBytes) : MAX_RESPONSE_BYTES;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), Math.max(1000, Math.min(HTTP_TIMEOUT_MS, Number(options.timeoutMs)||HTTP_TIMEOUT_MS)));
   try {
@@ -634,13 +644,13 @@ async function requestJson(settings = {}, pathname, options = {}) {
       body: options.body === undefined ? undefined : JSON.stringify(options.body)
     });
     let text;
-    if(options.maxResponseBytes&&response.body?.getReader){
-      if(Number(response.headers.get('content-length'))>options.maxResponseBytes){controller.abort();throw new Error('Respons GenieACS melebihi batas aman');}
-      const reader=response.body.getReader(),chunks=[];let bytes=0;
-      try{for(;;){const {done,value}=await reader.read();if(done)break;bytes+=value.length;if(bytes>options.maxResponseBytes){await reader.cancel();throw new Error('Respons GenieACS melebihi batas aman');}chunks.push(Buffer.from(value));}}finally{reader.releaseLock();}
-      text=Buffer.concat(chunks,bytes).toString('utf8');
-    }else{text=await response.text();if(options.maxResponseBytes&&Buffer.byteLength(text)>options.maxResponseBytes)throw new Error('Respons GenieACS melebihi batas aman');}
     if (options.onResponseStatus) options.onResponseStatus(response.status);
+    if(response.body?.getReader){
+      if(Number(response.headers?.get?.('content-length'))>maxResponseBytes){controller.abort();throw new Error('Respons GenieACS melebihi batas aman');}
+      const reader=response.body.getReader(),chunks=[];let bytes=0;
+      try{for(;;){const {done,value}=await reader.read();if(done)break;bytes+=value.length;if(bytes>maxResponseBytes){await reader.cancel();throw new Error('Respons GenieACS melebihi batas aman');}chunks.push(Buffer.from(value));}}finally{reader.releaseLock();}
+      text=Buffer.concat(chunks,bytes).toString('utf8');
+    }else{text=await response.text();if(Buffer.byteLength(text)>maxResponseBytes)throw new Error('Respons GenieACS melebihi batas aman');}
     let payload = null;
     if (text) {
       try {
@@ -667,7 +677,7 @@ async function requestJson(settings = {}, pathname, options = {}) {
 
 function getPathValue(source = {}, path = '') {
   if (!path) return '';
-  const direct = source[path];
+  const direct = Object.hasOwn(source, path) ? source[path] : undefined;
   if (direct && typeof direct === 'object' && Object.prototype.hasOwnProperty.call(direct, '_value')) {
     return parameterText(direct._value);
   }
@@ -676,7 +686,7 @@ function getPathValue(source = {}, path = '') {
   }
   const value = path.split('.').reduce((node, part) => {
     if (!node || typeof node !== 'object') return undefined;
-    return node[part];
+    return Object.hasOwn(node, part) ? node[part] : undefined;
   }, source);
   if (value && typeof value === 'object' && Object.prototype.hasOwnProperty.call(value, '_value')) {
     return parameterText(value._value);
@@ -689,7 +699,7 @@ function getPathState(source = {}, path = '') {
   if (!path) return { exists: false, path: '', value: '', writable: false };
   const value = path.split('.').reduce((node, part) => {
     if (!node || typeof node !== 'object') return undefined;
-    return node[part];
+    return Object.hasOwn(node, part) ? node[part] : undefined;
   }, source);
   if (value && typeof value === 'object' && Object.prototype.hasOwnProperty.call(value, '_value')) {
     return {
@@ -882,6 +892,7 @@ function convertTr069Temperature(rawValue) {
 }
 
 function redamanQuality(value) {
+  if (value === null || value === undefined || value === '') return '';
   const number = Number(value);
   if (!Number.isFinite(number)) return '';
   if (number <= HIGH_REDAMAN_THRESHOLD_DBM) return 'high';
@@ -916,35 +927,6 @@ function wifiPasswordParameterCandidates(index) {
   ];
 }
 
-function wifiDetailRefreshParameterNames(indexes = WIFI_CONFIGURATION_INDEXES) {
-  const names = new Set([
-    'Device.WiFi.SSID.*.SSID',
-    'Device.WiFi.SSID.*.Enable',
-    'Device.WiFi.AccessPoint.*.Security.*'
-  ]);
-  (Array.isArray(indexes) ? indexes : WIFI_CONFIGURATION_INDEXES).forEach((index) => {
-    const base = wifiConfigBase(index);
-    [
-      `${base}.SSID`,
-      `${base}.Enable`,
-      `${base}.Status`,
-      `${base}.BeaconType`,
-      `${base}.BasicAuthenticationMode`,
-      `${base}.BasicEncryptionModes`,
-      `${base}.WPAAuthenticationMode`,
-      `${base}.WPAEncryptionModes`,
-      `${base}.IEEE11iAuthenticationMode`,
-      `${base}.IEEE11iEncryptionModes`,
-      `${base}.TotalAssociations`,
-      `${base}.AssociatedDeviceNumberOfEntries`,
-      `${base}.WLAN_AssociatedDeviceNumberOfEntries`,
-      `${base}.PreSharedKey.*`,
-      `${base}.KeyPassphrase`,
-      `${base}.X_HW_PreSharedKey`
-    ].forEach((name) => names.add(name));
-  });
-  return [...names];
-}
 
 function existingWifiDetailParameterNames(device = {}) {
   const names = [];
@@ -2152,7 +2134,7 @@ async function listDevices(settings = {}, options = {}) {
       const autoRefresh = queueVirtualParameterAutoRefresh(settings, rows, options);
       const rxValues = summaryRows
         .map((row) => row.rxPowerValue)
-        .filter((value) => Number.isFinite(Number(value)));
+        .filter((value) => value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value)));
       const rxAverage = rxValues.length
         ? rxValues.reduce((sum, value) => sum + Number(value), 0) / rxValues.length
         : null;
@@ -2211,7 +2193,7 @@ async function listDevices(settings = {}, options = {}) {
   });
   const rxValues = rows
     .map((row) => row.rxPowerValue)
-    .filter((value) => Number.isFinite(Number(value)));
+    .filter((value) => value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value)));
   const rxAverage = rxValues.length
     ? rxValues.reduce((sum, value) => sum + Number(value), 0) / rxValues.length
     : null;
@@ -2304,7 +2286,7 @@ function clientRefreshParameterNames(raw = {}) {
   for (const index of Object.keys(raw.InternetGatewayDevice?.LANDevice?.['1']?.LANEthernetInterfaceConfig || {})) {
     if (/^\d+$/.test(index)) add(`InternetGatewayDevice.LANDevice.1.LANEthernetInterfaceConfig.${index}.AssociatedDeviceNumberOfEntries`);
   }
-  for (const [index, config] of Object.entries(raw.InternetGatewayDevice?.LANDevice?.['1']?.WLANConfiguration || {})) {
+  for (const index of Object.keys(raw.InternetGatewayDevice?.LANDevice?.['1']?.WLANConfiguration || {})) {
     if (!/^\d+$/.test(index) || genieAcsWifi.internalWlan(raw, index)) continue;
     const base = wifiConfigBase(index);
     for (const key of ['SSID', 'Enable', 'Status', 'Name', 'Standard', 'X_HW_RFBand', 'Channel', 'TotalAssociations', 'AssociatedDeviceNumberOfEntries', 'WLAN_AssociatedDeviceNumberOfEntries', 'AssociatedDevice']) add(`${base}.${key}`);
@@ -2318,7 +2300,7 @@ function clientRefreshParameterNames(raw = {}) {
 
 function queueClientRefresh(settings = {}, deviceId = '', raw = {}) {
   const cfg = normalizeSettings(settings);
-  const key = `${cfg.baseUrl}|${deviceId}`;
+  const key = `${deviceCacheScope(cfg)}${deviceId}`;
   const previous = clientDetailRefreshes.get(key);
   if (previous?.operation || previous?.expiresAt > Date.now()) return previous || null;
   const lastInform = Date.parse(raw._lastInform || '');
@@ -2365,7 +2347,7 @@ async function getClientDevice(settings = {}, deviceId = '', options = {}) {
   const raw = await getRawDevice(cfg, cleanId, { refresh: false });
   if (!raw) return null;
   const device = accurateClientDevice(normalizeDevice(raw, cfg));
-  const refresh = options.refresh === true ? queueClientRefresh(cfg, cleanId, raw) : clientDetailRefreshes.get(`${cfg.baseUrl}|${cleanId}`);
+  const refresh = options.refresh === true ? queueClientRefresh(cfg, cleanId, raw) : clientDetailRefreshes.get(`${deviceCacheScope(cfg)}${cleanId}`);
   return { ...device, clientRefreshPending: Boolean(refresh?.operation) };
 }
 
@@ -2399,11 +2381,14 @@ async function getClientCounts(settings = {}, deviceIds = [], options = {}) {
   const now = Date.now();
   pruneClientCountCache(now);
   const results = new Map();
+  const denied = new Set();
   const missing = [];
   for (const id of ids) {
-    const key = `${cfg.baseUrl}|${id}`;
+    const key = `${deviceCacheScope(cfg)}${id}`;
     const cached = options.refresh === true ? null : clientCountCache.get(key);
-    if (cached?.expiresAt > now) results.set(id, cached.value);
+    if (cached?.expiresAt > now) {
+      if (!options.authorizeDevice || await options.authorizeDevice(cached.identity || { id })) results.set(id, cached.value);
+    }
     else missing.push(id);
   }
   if (missing.length) {
@@ -2414,22 +2399,24 @@ async function getClientCounts(settings = {}, deviceIds = [], options = {}) {
     );
     for (const raw of Array.isArray(rawRows) ? rawRows : []) {
       const device = normalizeDevice(raw, cfg);
+      if (options.authorizeDevice && !await options.authorizeDevice(device)) { denied.add(device.id); continue; }
       const refresh = device.clientDataStale ? queueClientRefresh(cfg, device.id, raw) : null;
       const value = { ...clientCountPayload(device), known: !device.clientDataStale && device.online,
         pending: Boolean(refresh?.operation), updatedAt: device.clientDataUpdatedAt, online: device.online };
       if (!value.known) value.total = null;
       if (!value.id) continue;
       results.set(value.id, value);
-      clientCountCache.set(`${cfg.baseUrl}|${value.id}`, {
+      clientCountCache.set(`${deviceCacheScope(cfg)}${value.id}`, {
         expiresAt: Date.now() + CLIENT_COUNT_CACHE_TTL_MS,
+        identity: { id: device.id, username: device.username, serialNumber: device.serialNumber, tags: device.tags, nasId: device.nasId, nasName: device.nasName, nasIpAddress: device.nasIpAddress },
         value
       });
     }
     for (const id of missing) {
-      if (results.has(id)) continue;
+      if (results.has(id) || denied.has(id)) continue;
       const value = { id, total: null, wifi24: 0, wifi5: 0, lan: 0, hasWifi5: false, known: false, pending: false };
       results.set(id, value);
-      clientCountCache.set(`${cfg.baseUrl}|${id}`, {
+      clientCountCache.set(`${deviceCacheScope(cfg)}${id}`, {
         expiresAt: Date.now() + Math.min(5000, CLIENT_COUNT_CACHE_TTL_MS),
         value
       });
@@ -2916,11 +2903,13 @@ async function configureWan(settings = {}, deviceId = '', payload = {}) {
         });
       }
       const initializationValues = plan.vendor.id === 'zte'
-        ? plan.parameterValues.filter(([name]) => /\.(ConnectionType|X_ZTE-COM_VLANEnable)$/.test(name)) : [];
+        // Tagging is applied atomically with VLANID below, never while a new
+        // connection still has VLAN 0 (rejected by native ZTE firmware).
+        ? plan.parameterValues.filter(([name]) => /\.ConnectionType$/.test(name)) : [];
       if (initializationValues.length) {
         const initializationTask = await setParameterValues(settings, cleanId, initializationValues);
         tasks.push(initializationTask);
-        await assertNoTaskFault(settings, cleanId, initializationTask, 'Mode dan tagging WAN ZTE');
+        await assertNoTaskFault(settings, cleanId, initializationTask, 'Mode WAN ZTE');
       }
       const parameterValues = initializationValues.length
         ? plan.parameterValues.filter(([name]) => !initializationValues.some(([initialized]) => initialized === name)) : plan.parameterValues;
@@ -3592,6 +3581,7 @@ async function setPppCredentials(settings = {}, deviceId = '', payload = {}) {
 }
 
 module.exports = {
+  withRequestAuthorization: (authorize, run) => requestAuthorization.run(authorize, run),
   DEFAULT_BASE_URL,
   DEFAULT_PPP_PASSWORD_PARAMETERS,
   DEFAULT_RX_POWER_PARAMETERS,
@@ -3636,6 +3626,8 @@ module.exports = {
   setWifiPassword,
   setWifiSsid,
   _internal: {
+    requestJson,
+    queueVirtualParameterAutoRefresh,
     clientCountPayload,
     clientCountProjection,
     clientSnapshotTimestamp,

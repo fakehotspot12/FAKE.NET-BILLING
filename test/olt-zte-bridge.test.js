@@ -6,6 +6,14 @@ const selection = state => ({ address: state.address, serialNumber: state.serial
 const input = state => ({ ...selection(state), port: 'eth_0/4', mode: 'trunk', vlans: [101, 102] });
 const inspected = state => bridge.inspect(response(bridge.readCommands(selection(state)), state), selection(state));
 
+test('queued bridge saves preserve the other operator port and the latest valid binding wins on the same port',async()=>{
+ const {data,device,actor}=fixture(),state=model(),users=Array.from({length:3},(_,i)=>({...actor,id:'bridge-queue-'+i}));data.users.push(...users);
+ const options={rebaseLatest:true,transportOptions:{transports:{commands:async({commands})=>response(commands,state)}},beforeSend:async()=>{},afterSend:async()=>{}},changes=[{...input(state),mode:'access',vlans:[101]},{...input(state),port:'eth_0/2',mode:'access',vlans:[102]},{...input(state),mode:'access',vlans:[102]}],plans=[];
+ for(let i=0;i<3;i++)plans.push(await bridge.prepare(data,device,users[i],changes[i],options));
+ for(let i=0;i<3;i++){const plan=plans[i],result=await bridge.execute(data,device,users[i],{token:plan.token,revision:plan.revision,confirmId:device.id,confirmTarget:state.serialNumber,confirmImpact:true},options);assert(result.verified,result.message);}
+ assert(state.portConfig.includes('vlan port eth_0/4 mode tag vlan 102'));assert(state.portConfig.includes('vlan port eth_0/2 mode tag vlan 102'));assert(state.other.includes('vlan-filter iphost 1 pri 0 vlan 100'));
+});
+
 test('OMCI editor reads real equipment identity, hides private WAN/WiFi config and protects management VLAN', () => {
   const state = inspected(model()), view = bridge.publicState(state), value = bridge.build(state, input(model()));
   assert.equal(view.model, 'HG8145V5'); assert.equal(view.ethernet, 4); assert.equal(view.ports.length, 4);

@@ -97,7 +97,25 @@ test('secretary inherits every admin permission while retaining its own role and
 test('staff technicians cannot manage OLT registrations but retain ONU operations and ticket work',()=>{
  const permissions=auth.publicUser({id:'staff-unit',role:'technician',position:'Staf Teknisi dan Perlengkapan'}).permissions;
  for(const key of['olt:manage','olt:reboot','olt:pnp:manage','olt:pon:manage'])assert.equal(permissions.includes(key),false,key);
- for(const key of['olt:read','olt:onu:delete','olt:onu:reboot','olt:tickets:read','olt:tickets:write'])assert(permissions.includes(key),key);
+ for(const key of['olt:read','olt:onu:delete','olt:onu:reboot','olt:onu:configure','genieacs:write','olt:tickets:read','olt:tickets:write'])assert(permissions.includes(key),key);
+});
+test('ONU configuration permissions respect current account state and NAS scope without global PON or OLT privileges',()=>{
+ const pnp=require('../src/olt-zte-pnp'),{data,device}=require('./helpers/olt-pon-fixture').fixture();
+ const staff={id:'staff-config',role:'technician',position:'Staf Teknisi dan Perlengkapan',active:true,lockedNasIds:[device.nasId]};data.users.push(staff);
+ assert(pnp.canConfigure(data,device,staff));assert(!pnp.canManage(data,device,staff));assert.doesNotThrow(()=>pnp.checkOnu(data,device,staff));assert.throws(()=>pnp.check(data,device,staff),{status:403});
+ staff.lockedNasIds=['other-nas'];assert(!pnp.canConfigure(data,device,staff));staff.lockedNasIds=[device.nasId];staff.active=false;assert(!pnp.canConfigure(data,device,{...staff,active:true}));staff.active=true;staff.role='finance';assert(!pnp.canConfigure(data,device,{...staff,role:'technician'}));
+ for(const role of['finance','collector','viewer','partner','reseller_voucher'])assert(!auth.publicUser({role}).permissions.includes('olt:onu:configure'),role);
+ for(const role of['technician','noc']){const user=auth.publicUser({role,position:'Kepala Teknisi dan Perlengkapan'});assert(user.permissions.includes('olt:onu:configure'));assert(user.permissions.includes('olt:reboot'));assert(user.permissions.includes('olt:pon:manage'));}
+});
+test('per-ONU API routes and queued revalidation do not require global registration permissions',()=>{
+ const source=serverSource();
+ for(const[first,last]of[['const oltZteSettings=','const oltZteAcs='],['const oltZteAcs=','const oltZteBridge='],['const oltZteBridge=','const oltZteBandwidth='],['const oltZteBandwidth=','const oltZtePnp=']]){
+  const section=sourceSection(source,first,last);assert(section.includes("['olt:onu:configure','olt:pnp:manage']"));if(first!=='const oltZteBandwidth=')assert(!section.includes('pnp.canManage('));assert(section.includes('pnp.canConfigure'));
+ }
+ assert(sourceSection(source,'async function sendOltZteRequest(','async function requirePermission(').includes('pnp.canConfigure:pnp.canManage'));
+ assert(sourceSection(source,'const oltZtePnp=','const oltZteProfiles=').includes("requirePermission(req,res,'olt:pnp:manage')"));
+ assert(sourceSection(source,'const oltOnuDescription=','const oltRemovalPreview=').includes('validateBeforeMutation'));
+ const bandwidth=sourceSection(source,'const oltZteBandwidth=','const oltZtePnp=');assert(bandwidth.includes("result.value.kind==='onu'?pnp.canConfigure:pnp.canManage"));assert(bandwidth.includes("value.kind==='onu'?pnp.canConfigure:pnp.canManage"));
 });
 test('secretary passes admin-equivalent invoice cancellation and sensitive gateway role gates',()=>{
  const source=serverSource(),cancel=sourceSection(source,'function invoiceCancelAllowedUser(', 'const RADBOOX_STALE_MS');

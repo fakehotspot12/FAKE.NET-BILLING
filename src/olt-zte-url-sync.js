@@ -3,7 +3,7 @@ const crypto=require('node:crypto'),pnp=require('./olt-zte-pnp'),reg=require('./
 const connection=device=>pnp.signature({...device,updatedAt:''}),terminal=new Set(['applied','already','protected','uncertain']);
 const ready=item=>!terminal.has(item.status)&&(!item.nextAt||Date.now()>=Date.parse(item.nextAt));
 function current(device){const job=device.onuUrlSync;return job?.connection===connection(device)?job:null;}
-function pending(device){const job=current(device),config=policy.settings(device);return device.vendor==='zte'&&device.enabled&&device.cliEnabled&&config.enabled&&job?.status==='pending'&&job.url===config.acsUrl;}
+function pending(device){const job=current(device),config=policy.settings(device);return !policy.newOnly(device)&&device.vendor==='zte'&&device.enabled&&device.cliEnabled&&config.enabled&&job?.status==='pending'&&job.url===config.acsUrl;}
 function summary(device){const job=current(device);if(!job)return null;const counts={};for(const row of job.items)counts[row.status]=(counts[row.status]||0)+1;return{id:job.id,total:job.items.length,url:job.url,status:job.status,counts,updatedAt:job.updatedAt,urlOnly:job.urlOnly===true,vlanSync:vlans.summary(device)};}
 function report(data,device,input={}){
  const job=current(device);if(!job)return{summary:null,items:[],total:0,page:1,pages:1,limit:25};
@@ -12,6 +12,7 @@ function report(data,device,input={}){
  return{summary:summary(device),items:matches.slice((page-1)*limit,page*limit).map(row=>({name:row.name||'',serialNumber:row.serialNumber,address:row.address,status:row.status,message:row.message||'',updatedAt:row.updatedAt||''})),total:matches.length,page,pages,limit};
 }
 function enqueue(data,device,snapshot,actor,previous,options={}){
+ if(policy.newOnly(device))throw Error('Mode migrasi hanya memproses registrasi baru; URL ONU existing tidak diantrekan');
  if(!pnp.canManage(data,device,actor))throw Error('Tidak memiliki izin sinkronisasi URL OLT');
  const config=policy.settings(device);if(!config.enabled){cancel(device);return null;}
  const job=current(device);

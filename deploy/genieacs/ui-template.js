@@ -1,7 +1,17 @@
 'use strict';
 
 // Native GenieACS 1.2 components; no model-specific instance numbers or runtime data.
-const VERSION = '1';
+const VERSION = '2';
+const responsiveStyle = '\n/* BILLING_ACS_RESPONSIVE_V2 */\n'
+  + '.overview-chart-group{flex-wrap:wrap;align-items:flex-start}'
+  + '#content{min-width:0}.page-overview{max-width:100%}'
+  + '@media(max-width:700px){#header>nav{position:static;display:block;clear:both;max-width:100%;overflow-x:auto}'
+  + '#header>nav>ul{display:flex;white-space:nowrap;margin:0 6px}#header>nav>ul>li{flex:0 0 auto}'
+  + '#header>nav>ul>li>a{min-width:0;padding:8px 12px}'
+  + '#header>.drawer-wrapper{width:calc(100% - 12px);margin-left:0;left:6px}'
+  + '.page-overview .pie-chart{box-sizing:border-box;max-width:calc(100% - 16px);margin:8px}'
+  + '.page-overview .pie-chart>.legend{margin:10px 0;white-space:normal}'
+  + '.page-overview .pie-chart>svg{max-width:100%;height:auto}}\n';
 const summonLeafPaths = [
   'InternetGatewayDevice.WANDevice.*.WANConnectionDevice.*.WANPPPConnection.*.Name',
   'InternetGatewayDevice.WANDevice.*.WANConnectionDevice.*.WANPPPConnection.*.Enable',
@@ -81,6 +91,10 @@ function buildTemplate(summonParameters = []) {
     field('Suhu (C)', 'VirtualParameters.gettemp'),
     field('Klien aktif', 'VirtualParameters.activedevices'),
     field('Uptime perangkat', 'VirtualParameters.getdeviceuptime'),
+    field('Uptime PPPoE', 'VirtualParameters.getpppuptime'),
+    field('MAC PPPoE', 'VirtualParameters.pppoeMac'),
+    field('SN PON', 'VirtualParameters.getSerialNumber'),
+    field('Terdaftar', 'DATE_STRING(Events.Registered)'),
     component('container', { label: quote('Inform terakhir'), element: quote('span.inform'), components: [
       component('parameter', { parameter: 'DATE_STRING(Events.Inform)' }),
       component('overview-dot', { chart: quote('online') }),
@@ -123,7 +137,8 @@ function buildTemplate(summonParameters = []) {
     container('details', [container('summary', [quote('Kredensial perangkat dan WiFi')]),
       scroll(component('parameter-list', { parameters: [field('User admin', 'VirtualParameters.userAdmin'),
         field('Password admin', 'VirtualParameters.userPassword'), field('Super admin', 'VirtualParameters.superAdmin'),
-        field('Password super admin', 'VirtualParameters.superPassword')] })),
+        field('Password super admin', 'VirtualParameters.superPassword'), field('Username PPPoE', 'VirtualParameters.pppoeUsername'),
+        field('Password PPPoE', 'VirtualParameters.pppoePassword')] })),
       scroll(wanTable([table('Kredensial PPPoE', 'WANPPPConnection', [field('Username', 'Username'), field('Password', 'Password')])])),
       scroll(table('Kredensial PPP (TR181)', 'Device.PPP.Interface', [field('Username', 'Username'), field('Password', 'Password')])),
       scroll(lanTable('Kunci WiFi (TR098)', 'WLANConfiguration', wifiPasswords)),
@@ -154,20 +169,167 @@ function buildTemplate(summonParameters = []) {
     offline: { label: quote('Inform > 24 jam / belum ada'), color: quote('#b24b50'),
       filter: 'Events.Inform <= NOW() - 86400000 OR Events.Inform IS NULL' }
   };
+  const slice = (label, color, filter) => ({ label: quote(label), color: quote(color), filter });
+  const chart = (label, slices) => ({ label: quote(label), slices });
+  const available = p => `${p} IS NOT NULL AND ${p} <> "" AND ${p} <> "N/A" AND ${p} <> "-"`;
+  const missing = p => `${p} IS NULL OR ${p} = "" OR ${p} = "N/A" OR ${p} = "-"`;
+  const vendor = 'DeviceID.Manufacturer';
+  const isHuawei = `${vendor} LIKE "Huawei%" OR ${vendor} LIKE "HUAWEI%" OR ${vendor} LIKE "EcomTech%"`;
+  const isZte = `${vendor} LIKE "ZTE%"`;
+  const isFh = `${vendor} LIKE "FiberHome%" OR ${vendor} LIKE "FIBERHOME%"`;
+  const pon = 'VirtualParameters.getponmode', rx = 'VirtualParameters.RXPower', temp = 'VirtualParameters.gettemp', active = 'VirtualParameters.activedevices';
+  // VPs may be strings. Fixed-width decimal matches keep negative dBm ordering
+  // correct and stay below the native query synthesizer's complexity limit.
+  const decimal = (p, width, sign = '') => `(${p} LIKE ${quote(sign + '_'.repeat(width))} OR ${p} LIKE ${quote(sign + '_'.repeat(width) + '.%')})`;
+  const opticalNormal = `(${rx} > -27 AND ${rx} < 0) OR ${decimal(rx,1,'-')} OR (${decimal(rx,2,'-')} AND ${rx} < "-27")`;
+  const opticalWeak = `(${rx} >= -70 AND ${rx} <= -27) OR (${decimal(rx,2,'-')} AND ${rx} >= "-27" AND ${rx} < "-71")`;
+  const tempCool = `(${temp} >= 0 AND ${temp} < 45) OR ${decimal(temp,1)} OR (${decimal(temp,2)} AND ${temp} < "45")`;
+  const tempWarm = `(${temp} >= 45 AND ${temp} < 60) OR (${decimal(temp,2)} AND ${temp} >= "45" AND ${temp} < "60")`;
+  const tempHot = `(${temp} >= 60 AND ${temp} < 200) OR (${decimal(temp,2)} AND ${temp} >= "60") OR ${temp} LIKE "1__%"`;
+  const charts = {
+    online: chart('Inform Perangkat', slices),
+    manufacturer: chart('Produsen Perangkat', {
+      huawei: slice('Huawei', '#249867', isHuawei), zte: slice('ZTE', '#287db6', isZte),
+      fiberhome: slice('FiberHome', '#be8421', isFh),
+      other: slice('Lainnya / belum terbaca', '#7b8490', `(${vendor} IS NULL) OR NOT ((${isHuawei}) OR (${isZte}) OR (${isFh}))`)
+    }),
+    optical: chart('Redaman Optik', {
+      normal: slice('Di atas -27 dBm', '#249867', opticalNormal),
+      weak: slice('-27 dBm atau lebih lemah', '#b24b50', opticalWeak),
+      unknown: slice('Belum terukur / tidak valid', '#7b8490', `(${missing(rx)}) OR NOT ((${opticalNormal}) OR (${opticalWeak}))`)
+    }),
+    temperature: chart('Suhu Perangkat', {
+      normal: slice('Di bawah 45 C', '#249867', tempCool), warm: slice('45 - 59 C', '#be8421', tempWarm),
+      hot: slice('60 C ke atas', '#b24b50', tempHot),
+      unknown: slice('Belum terukur', '#7b8490', `(${missing(temp)}) OR NOT ((${tempCool}) OR (${tempWarm}) OR (${tempHot}))`)
+    }),
+    clients: chart('Klien Terkoneksi', {
+      none: slice('0 klien', '#7b8490', `${active} = "0" OR ${active} = 0`),
+      present: slice('Ada klien aktif', '#287db6', `(${available(active)}) AND ${active} <> "0" AND ${active} <> 0`),
+      unknown: slice('Belum terbaca', '#be8421', missing(active))
+    }),
+    access: chart('Jenis Akses', {
+      gpon: slice('GPON', '#287db6', `${pon} LIKE "%GPON%"`),
+      epon: slice('EPON', '#249867', `${pon} LIKE "%EPON%"`),
+      other: slice('Lainnya / belum terbaca', '#7b8490', `(${pon} IS NULL) OR NOT (${pon} LIKE "%GPON%" OR ${pon} LIKE "%EPON%")`)
+    }),
+    registered: chart('Registrasi ACS', {
+      recent: slice('7 hari terakhir', '#287db6', 'Events.Registered > NOW() - 604800000'),
+      previous: slice('Lebih dari 7 hari', '#249867', 'Events.Registered <= NOW() - 604800000'),
+      unknown: slice('Belum tercatat', '#7b8490', 'Events.Registered IS NULL')
+    })
+  };
   return flatten({ ui: { device, index, filters, overview: {
-    charts: { online: { label: quote('Inform Perangkat'), slices } },
-    groups: { online: { label: quote('Ringkasan ACS'), charts: [quote('online')] } }
+    charts,
+    groups: {
+      monitoring: {label: quote('Pemantauan Perangkat'), charts: ['online','optical','temperature','clients'].map(quote)},
+      inventory: {label: quote('Inventaris ACS'), charts: ['manufacturer','access','registered'].map(quote)}
+    }
   } } });
 }
 
 const isTemplateKey = id => /^ui\.(?:device|index|filters|overview)\./.test(id);
+
+function patchOtherWanTemplate(sourceRows = []) {
+  const rows = sourceRows.map(row => ({ ...row }));
+  if (rows.some(row => row._id.endsWith('.element.attributes.class') && row.value.includes('billing-acs-other-wan'))) return rows;
+  const allRoot = 'ui.device.22';
+  if (!rows.some(row => row._id === allRoot + '.components.1.type' && row.value === "'all-parameters'")) {
+    throw Error('Layout All parameters belum dikenali; konfigurasi UI tidak diubah');
+  }
+  if (rows.some(row => /^ui\.device\.(?:24|25)(?:\.|$)/.test(row._id))) throw Error('Slot UI fallback WAN sudah digunakan');
+  const category = rows.find(row => row._id === 'ui.overview.charts.ont-type.slices.6_Other.filter');
+  if (!category?.value) throw Error('Filter kategori Other belum tersedia');
+  const other = `COALESCE((${category.value}), TRUE)`;
+  const wanComponents = new Set();
+  for (const row of rows) {
+    const match = row._id.match(/^(ui\.device\.(?:[3-9]|1[0-2])\.components\.\d+)\./);
+    if (match && (row._id.endsWith('.parameter') && /^InternetGatewayDevice\.WANDevice(?:\.|$)/.test(row.value)
+      || /\.parameters\.0\.label$/.test(row._id) && /^['"]WAN(?:[ -]|')/i.test(row.value))) wanComponents.add(match[1]);
+  }
+  for (const prefix of wanComponents) {
+    const filter = rows.find(row => row._id === prefix + '.filter');
+    const previous = filter?.value;
+    const value = previous ? `(${previous}) AND NOT (${other})` : `NOT (${other})`;
+    if (filter) filter.value = value;
+    else rows.push({ _id: prefix + '.filter', value });
+  }
+  for (const row of rows) if (row._id.startsWith(allRoot + '.')) row._id = row._id.replace(allRoot + '.', 'ui.device.25.');
+  const fallback = buildTemplate().filter(row => row._id.startsWith('ui.device.1.')).map(row => ({
+    ...row, _id: row._id.replace('ui.device.1.', allRoot + '.')
+  }));
+  fallback.push({ _id: allRoot + '.filter', value: other });
+  fallback.find(row => row._id === allRoot + '.element.attributes.class').value = '"billing-acs-ui billing-acs-other-wan"';
+  return [...rows, ...fallback];
+}
+
+function buildReferenceTemplate() {
+  return patchNativeWanTemplate(patchOtherWanTemplate(require('./ui-reference.json')));
+}
+
+function patchNativeWanTemplate(sourceRows = []) {
+  const rows = sourceRows.map(row => ({ ...row }));
+  if (rows.some(row => row._id === 'ui.device.22.element.attributes.class' && row.value.includes('billing-acs-native-wan'))) return rows;
+  const marker = rows.find(row => row._id === 'ui.device.22.element.attributes.class');
+  if (!marker?.value.includes('billing-acs-other-wan')) throw Error('Panel WAN utama belum dikenali; UI tidak diubah');
+  const reference = new Map(require('./ui-reference.json').map(row => [row._id, row.value]));
+  const groups = new Map();
+  for (const row of rows) {
+    const match = row._id.match(/^(ui\.device\.(?:[3-9]|1[0-2]))\.components\.(\d+)\./);
+    if (!match) continue;
+    const isWan = row._id.endsWith('.parameter') && /^InternetGatewayDevice\.WANDevice(?:\.|$)/.test(row.value)
+      || /\.parameters\.0\.label$/.test(row._id) && /^['"]WAN(?:[ -]|')/i.test(row.value);
+    if (isWan) {
+      if (!groups.has(match[1])) groups.set(match[1], new Set());
+      groups.get(match[1]).add(Number(match[2]));
+    }
+  }
+  const moved = new Set(), additions = [];
+  for (const [vendor, indices] of groups) {
+    const destination = vendor + '.components.99';
+    if (rows.some(row => row._id.startsWith(destination + '.'))) throw Error('Slot pengaturan WAN lanjutan sudah digunakan');
+    additions.push(...flatten(container('details', [container('summary', [quote('Pengaturan WAN lanjutan')])], 'width:100%;min-width:0;max-width:100%;margin-bottom:1rem;'), destination));
+    let index = 1;
+    for (const originalIndex of [...indices].sort((a, b) => a - b)) {
+      const prefix = vendor + '.components.' + originalIndex + '.';
+      for (const row of rows.filter(row => row._id.startsWith(prefix))) {
+        moved.add(row._id);
+        // Undo only the fallback suppression introduced by our earlier patch.
+        if (row._id === prefix + 'filter' && !reference.has(row._id)) continue;
+        additions.push({ ...row, _id: destination + '.components.' + index + '.' + row._id.slice(prefix.length), value: reference.get(row._id) ?? row.value });
+      }
+      index++;
+    }
+  }
+  marker.value = '"billing-acs-ui billing-acs-other-wan billing-acs-native-wan"';
+  const filter = rows.find(row => row._id === 'ui.device.22.filter');
+  if (!filter) throw Error('Filter panel WAN belum tersedia');
+  filter.value = 'COALESCE(DeviceID.Manufacturer <> "MikroTik", TRUE)';
+  return [...rows.filter(row => !moved.has(row._id)), ...additions];
+}
+
+function patchResponsiveUi(publicDirs, fs = require('node:fs')) {
+  const path = require('node:path'), changed = [];
+  for (const directory of [...new Set(publicDirs)]) {
+    if (!fs.existsSync(directory)) continue;
+    for (const name of fs.readdirSync(directory).filter(name => /^app-[A-Z0-9]+\.css$/i.test(name))) {
+      const file = path.join(directory, name), source = fs.readFileSync(file, 'utf8');
+      if (source.includes('BILLING_ACS_RESPONSIVE_V2')) continue;
+      if (!source.includes('.overview-chart-group') || !source.includes('#header>nav')) continue;
+      const backup = file + '.billing-responsive.bak';
+      if (!fs.existsSync(backup)) fs.copyFileSync(file, backup);
+      fs.writeFileSync(file, source + responsiveStyle); changed.push(name);
+    }
+  }
+  return changed;
+}
 
 async function installFreshTemplate({ initialized, read, put, remove, summonParameters = [] }) {
   if (!initialized) return { installed: false, reason: 'existing-ui' };
   const before = await read();
   if (!Array.isArray(before)) throw Error('Snapshot UI GenieACS tidak valid');
   const previous = before.filter(row => isTemplateKey(row._id));
-  const rows = buildTemplate(summonParameters), expected = new Map(rows.map(row => [row._id, row.value]));
+  const rows = buildReferenceTemplate(), expected = new Map(rows.map(row => [row._id, row.value]));
   try {
     // A scalar element and its new element.tag children cannot coexist in the UI cache.
     for (const row of previous) await remove(row._id);
@@ -194,4 +356,4 @@ async function installFreshTemplate({ initialized, read, put, remove, summonPara
   }
 }
 
-module.exports = { VERSION, buildTemplate, installFreshTemplate, isTemplateKey, summonLeafPaths };
+module.exports = { VERSION, buildTemplate, buildReferenceTemplate, patchOtherWanTemplate, patchNativeWanTemplate, installFreshTemplate, isTemplateKey, summonLeafPaths, patchResponsiveUi, responsiveStyle };

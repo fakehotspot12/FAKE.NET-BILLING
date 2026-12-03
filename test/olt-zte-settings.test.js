@@ -2,6 +2,30 @@
 const test=require('node:test'),assert=require('node:assert/strict'),{PassThrough}=require('node:stream');
 const settings=require('../src/olt-zte-settings'),reg=require('../src/olt-zte-registration'),tr=require('../src/olt-zte-tr069'),vendors=require('../src/olt-vendors'),fns=require('./helpers/olt-settings-fixture');
 const topology=state=>({kind:'services',tcont:structuredClone(state.unit.tcont),gems:structuredClone(state.unit.gems),services:structuredClone(state.unit.services)});
+test('queued saves from three technicians preserve independent field edits and the last valid shared field wins',async()=>{
+ const f=fns.fixture();f.model.catalogue.tcont.push({name:'UP80',type:4,fixed:0,assured:0,maximum:80000});
+ const users=Array.from({length:3},(_,i)=>({...f.actor,id:'queue-tech-'+i}));f.data.users.push(...users);
+ const before=fns.snapshot(f),changes=users.map(()=>topology(before.state));changes[0].tcont[0].profile='UP120';changes[1].gems[0].downstream='DOWN120';changes[2].tcont[0].profile='UP80';let active=0,peak=0,writes=0;
+ const options={rebaseLatest:true,transportOptions:{transports:{commands:async({commands})=>{active++;peak=Math.max(peak,active);if(commands.includes('configure terminal'))writes++;const result=fns.response(commands,f.model);active--;return result;}}},beforeSend:async()=>require('../src/olt-onu-policy').save(f.device,before.value.serialNumber,{services:'manual'}),afterSend:async()=>{}};
+ const prepared=[];for(let i=0;i<3;i++)prepared.push(await settings.prepare(f.data,f.device,users[i],{...before.value,change:changes[i]},options));
+ const queue=require('../src/olt-zte-requests').create(),session='test-session',jobs=prepared.map((plan,i)=>queue.submit({actorId:users[i].id,session,oltId:f.device.id,resource:'onu-settings',input:{action:'apply',queued:true,requestId:require('node:crypto').randomUUID(),token:plan.token},validate:async()=>{},perform:()=>settings.execute(f.data,f.device,users[i],{token:plan.token,revision:plan.revision,confirmId:f.device.id,confirmTarget:before.value.serialNumber,confirmImpact:true},options)}));
+ for(let i=0;i<jobs.length;i++){let result;for(let n=0;n<100;n++){result=queue.get(jobs[i].id,{actorId:users[i].id,session,oltId:f.device.id});if(['complete','failed'].includes(result.state))break;await new Promise(resolve=>setTimeout(resolve,5));}assert.equal(result.state,'complete',result.error);assert(result.result.verified,result.result.message);}
+ assert.equal(f.model.onu.tcont[0].profile,'UP80');assert.equal(f.model.onu.gems[0].downstream,'DOWN120');assert.deepEqual(f.model.onu.services,before.state.unit.services);assert.equal(writes,3);assert.equal(peak,1);
+});
+test('rebasing never restores deleted rows, overwrites new ID collisions or bypasses modem identity and destructive confirmation',()=>{
+ const f=fns.fixture(),before=fns.snapshot(f),change=topology(before.state);change.tcont[0].profile='UP120';const plan={...before,native:settings.build(before.state,before.catalogue,change)};
+ const removed=structuredClone(before.state);removed.unit.tcont=[];assert.throws(()=>settings.rebaseChange(plan,removed),/sudah dihapus/);
+ const replaced=structuredClone(before.state);replaced.unit.serialNumber='HWTC11223344';assert.throws(()=>settings.rebaseChange(plan,replaced),/SN/);
+ const adding=topology(before.state);adding.tcont.push({id:2,profile:'UP120'});const addPlan={...before,native:settings.build(before.state,before.catalogue,adding)},collision=structuredClone(before.state);collision.unit.tcont.push({id:2,profile:'UP60'});assert.throws(()=>settings.rebaseChange(addPlan,collision),/ID layanan baru/);
+ const deletion=topology(before.state);deletion.services=[];const removing={...before,native:settings.build(before.state,before.catalogue,deletion)},drift=structuredClone(before.state);drift.management.push('unrelated setting changed');assert.throws(()=>settings.rebaseChange(removing,drift),/penghapusan/);
+});
+test('manual management IP Host requests VoIP/TR069 but other VLANs and PPPoE do not acquire that policy',()=>{
+ const f=fns.fixture();f.model.onu.services.push({id:2,gem:1,userVlan:100,vlan:100});f.model.management.push({name:'management',gem:1,vlan:100});
+ const before=fns.snapshot(f),native=settings.build(before.state,before.catalogue,{kind:'iphost',id:1,operation:'save',mode:'dhcp',vlan:100,priority:0}),spec={...before,native};
+ assert(native.managementWrites.includes('wan 1 service tr069 voip'));assert(native.managementWrites.indexOf('wan 1 service tr069 voip')>native.managementWrites.findIndex(line=>line.startsWith('ip-host 1 ')));
+ const actual=settings.verifyResult(fns.response(settings.writeCommands(spec),f.model),spec);assert.equal(tr.serviceResult(actual,native.servicePolicy).nativeConfigured,true);
+ const other=fns.fixture(),snapshot=fns.snapshot(other),data=settings.build(snapshot.state,snapshot.catalogue,{kind:'iphost',id:1,operation:'save',mode:'dhcp',vlan:101,priority:0});assert(!data.managementWrites.some(line=>line.startsWith('wan ')));
+});
 test('ONU IP telemetry without native declarations is not a removable OLT IP Host',()=>{
  const f=fns.fixture(),before=fns.snapshot(f),state=before.state;state.hosts[0]={...state.hosts[0],dhcp:'disable',configuredIp:'0.0.0.0',ip:'192.0.2.18',mac:'001122334455'};
  state.management.push('switchport-bind switch_0/1 iphost 1');const original=structuredClone(state),host=settings.hostView(state)[0];assert(host.configured);assert(host.reportedOnly);assert.equal(host.nativeConfigured,false);assert.equal(host.editable,false);assert.equal(host.removable,false);assert.match(host.removeReason,/tidak ada konfigurasi/i);
@@ -19,14 +43,14 @@ test('removing one native host clears only its filters even when its VLAN mappin
 test('a mode-only native declaration can be removed without issuing a reset of the host',()=>{
  const f=fns.fixture();f.model.extra.push('vlan-filter-mode iphost 1 tag-filter vlan-filter untag-filter discard');const before=fns.snapshot(f),host=settings.hostView(before.state)[0];assert(host.configured&&host.nativeConfigured&&host.removable);const native=settings.build(before.state,before.catalogue,{kind:'iphost',id:1,operation:'remove'});assert.deepEqual(native.managementWrites,['no vlan-filter-mode iphost 1']);const actual=settings.verifyResult(fns.response(settings.writeCommands({...before,native}),f.model),{...before,native});assert.equal(settings.hostView(actual)[0].configured,false);
 });
-test('removal retains VLAN100, advanced WAN, unknown syntax and unverified native protection',()=>{
- for(const alter of[state=>state.management.push('vlan-filter iphost 1 pri 0 vlan 100'),state=>state.management.push('ip-profile 1 existing'),state=>state.management.push('vlan-filter-mode iphost 1 advanced-mode'),state=>state.writeVerified=false,state=>state.hosts[0].available=false]){
+test('removal retains advanced WAN, unknown syntax and unverified native protection',()=>{
+ for(const alter of[state=>state.management.push('ip-profile 1 existing'),state=>state.management.push('vlan-filter-mode iphost 1 advanced-mode'),state=>state.writeVerified=false,state=>state.hosts[0].available=false]){
   const f=fns.fixture();f.model.extra.push('ip-host 1 dhcp-enable enable ping-response enable traceroute-response enable','vlan-filter iphost 1 pri 0 vlan 101');const before=fns.snapshot(f);alter(before.state);assert.equal(settings.hostView(before.state)[0].removable,false);assert.throws(()=>settings.build(before.state,before.catalogue,{kind:'iphost',id:1,operation:'remove'}));
  }
 });
-test('VLAN100 native host remains protected without a TR069 label while non100 TR069 is not policy locked',()=>{
+test('manual VLAN100 IP Host removal is allowed without deleting its transport or unrelated services',()=>{
  const f=fns.fixture();f.model.extra.push('ip-host 1 dhcp-enable enable','vlan-filter iphost 1 pri 0 vlan 100');const before=fns.snapshot(f),host=settings.hostView(before.state)[0];
- assert.equal(host.acs,false);assert.equal(host.removable,false);assert.equal(host.editable,false);assert.match(host.removeReason,/VLAN 100/);assert.throws(()=>settings.build(before.state,before.catalogue,{kind:'iphost',id:1,operation:'remove'}),/VLAN 100/);
+ assert.equal(host.acs,false);assert(host.removable);assert(host.editable);const removal=settings.build(before.state,before.catalogue,{kind:'iphost',id:1,operation:'remove'});assert(removal.managementWrites.includes('no ip-host 1'));assert.deepEqual(removal.interfaceWrites,[]);assert(removal.impacts.some(line=>line.includes('Koneksi ACS')));assert(!removal.managementWrites.some(line=>/^(?:no service|no gemport|no vlan 100|no tr069)/.test(line)));
  const other=fns.fixture();other.model.extra.push('ip-host 1 dhcp-enable enable','vlan-filter iphost 1 pri 0 vlan 101','tr069-mgmt 1 state unlock tag pri 0 vlan 101 acs http://192.0.2.10/');const second=fns.snapshot(other);assert(settings.hostView(second.state)[0].removable);assert(settings.build(second.state,second.catalogue,{kind:'iphost',id:1,operation:'remove'}).managementWrites.includes('no ip-host 1'));
 });
 test('default IP Host UI keeps reported-only observations out of the native count and separates delete permission',()=>{
@@ -90,8 +114,9 @@ test('both managed hosts retain Static support and safely switch between all thr
 test('IP Host remove clears its policy while retaining Internet service and switch topology',()=>{
  const f=fns.fixture();f.model.extra.push('switchport-bind switch_0/1 iphost 2','ip-host 2 dhcp-enable enable ping-response enable traceroute-response enable','vlan-filter-mode iphost 2 tag-filter vlan-filter untag-filter discard','vlan-filter iphost 2 pri 0 vlan 101');const before=fns.snapshot(f),native=settings.build(before.state,before.catalogue,{kind:'iphost',operation:'remove',id:2}),spec={...before,native};const actual=settings.verifyResult(fns.response(settings.writeCommands(spec),f.model),spec);assert(actual.management.includes('switchport-bind switch_0/1 iphost 2'));assert(!settings.hostView(actual)[1].configured);assert.deepEqual(actual.unit,before.state.unit);
 });
-test('ACS-bound and PPPoE hosts cannot be overwritten or removed in the generic editor',()=>{
- const f=fns.fixture();for(const lines of[['vlan-filter iphost 1 pri 0 vlan 100','tr069-mgmt 1 state lock tag pri 0 vlan 100 acs http://192.0.2.10/'],['pppoe 1 nat enable user private password private']]){const before=fns.snapshot(f);before.state.management.push(...lines);assert.throws(()=>settings.build(before.state,before.catalogue,{kind:'iphost',operation:'remove',id:1}));}
+test('ACS label is not a blanket manual IP Host lock; unsupported PPPoE remains protected',()=>{
+ const f=fns.fixture(),before=fns.snapshot(f);before.state.management.push('vlan-filter iphost 1 pri 0 vlan 100','tr069-mgmt 1 state lock tag pri 0 vlan 100 acs http://192.0.2.10/');assert(settings.build(before.state,before.catalogue,{kind:'iphost',operation:'remove',id:1}).managementWrites.every(line=>!line.includes('no tr069')));
+ const unsupported=fns.snapshot(f);unsupported.state.management.push('pppoe 1 nat enable user private password private');assert.throws(()=>settings.build(unsupported.state,unsupported.catalogue,{kind:'iphost',operation:'remove',id:1}));
 });
 test('empty-looking hosts referenced by advanced WAN/profile configuration remain protected',()=>{
  const f=fns.fixture();for(const line of['ip-profile 2 profile-existing','wan-ip 2 mode static','service voice type voip iphost 2 gemport 1 vlan 101']){const before=fns.snapshot(f);before.state.management.push(line);const row=settings.hostView(before.state).find(row=>row.id===2);assert(row.configured);assert.equal(row.editable,false);assert.throws(()=>settings.build(before.state,before.catalogue,{kind:'iphost',operation:'save',id:2,mode:'dhcp',priority:0,vlan:101}),/lanjutan/);}

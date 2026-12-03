@@ -237,6 +237,7 @@ function validateDevice(data, payload = {}, previous = {}) {
     links: previous.links || {}, createdAt: previous.createdAt || new Date().toISOString(), updatedAt: new Date().toISOString() };
   if(payload.onuAcs!==undefined){
     if(vendor!=='zte')throw new Error('Pengaturan otomatis VLAN100 ACS tersedia untuk OLT ZTE');
+    if(require('./olt-acs-policy').newOnly(previous)&&payload.onuAcs.newOnuManagementVendors===undefined)throw new Error('Buka ulang pengaturan ACS; kebijakan migrasi tidak boleh dihapus oleh formulir lama');
     if(require('./olt-zte-registration').isBusy(device.id)||require('./olt-zte-bandwidth').isBusy(device.id)||require('./olt-zte-bridge').isBusy(device.id))throw new Error('Tunggu proses ONU selesai sebelum mengubah pengaturan ACS OLT');
     device.onuAcs=require('./olt-acs-policy').normalize(payload.onuAcs);
   }
@@ -393,6 +394,7 @@ async function onuPage(data, devices, options = {}, management = false) {
     if(next&&readings.size){next.summary=summarizeOnus(next.onus);snapshot=next;remember(cache,cacheKey(device),next);if(redis.enabled())try{await redis.set(cacheKey(device),JSON.stringify(next),86400);}catch{}publicRow.summary=next.summary;}
   }
   rows=require('./onu-model').enrichPage(data,device,require('./olt-zte-catalogue').identifyOnus(data,device,rows));
+  if(device.vendor==='zte'&&options.activity==='1')rows=await require('./olt-zte-inventory').enrichActivity(data,device,rows,{background:true});
   return { device:publicRow,devices:[publicRow],ports:require('./olt-pon').decorate(data,device,snapshot?.ports||[]).map(row=>({...row,filteredTotal:ponCounts.get(row.ponKey)||0,oltId:device.id,oltName:device.name})),summary:publicRow.inventoryAvailable!==false?publicRow.summary:null,onus:rows.map(row=>({...row,oltId:device.id,oltName:device.name})),filteredTotal:matches.length,total:filtered.length,page,pages,limit,selectionRequired:false,...(statusRead?{statusRead}:{}) };
 }
 async function searchOnus(data,user,options={},helpers={}){
@@ -413,12 +415,13 @@ async function searchOnus(data,user,options={},helpers={}){
       const observedAt=snapshot.lastSuccessAt||snapshot.checkedAt||'',checkedAt=Number.isFinite(Date.parse(observedAt))?new Date(observedAt).toISOString():'',stale=Boolean(device.enabled===false||snapshot.inventoryAvailable===false||snapshot.stale||snapshot.pendingRefresh||snapshot.status!=='online'||!checkedAt||now-Date.parse(checkedAt)>CACHE_MS*2);
       index=linkedOnus(data,device,snapshot.onus,snapshot).flatMap(onu=>{
         const position=actionPosition(device,onu.id);if(!position||!onu.serialNumber)return[];
-        const row={id:String(onu.id),serialNumber:String(onu.serialNumber).slice(0,32),name:onu.customerName||onu.name||'',description:onu.name||'',username:onu.customerUsername||'',oltId:device.id,oltName:device.name,ponKey:position.ponKey,onuId:position.onuId,status:onu.status,condition:onu.condition||onu.status,identityAmbiguous:onu.identityAmbiguous===true,stale,checkedAt};
+        const row={id:String(onu.id),serialNumber:String(onu.serialNumber).slice(0,32),name:onu.customerName||onu.name||'',description:onu.name||'',username:onu.customerUsername||'',oltId:device.id,oltName:device.name,ponKey:position.ponKey,onuId:position.onuId,status:onu.status,condition:onu.condition||onu.status,rxPower:Number.isFinite(onu.rxPower)?onu.rxPower:null,distance:Number.isFinite(onu.distance)?onu.distance:null,model:onu.model||'',identityAmbiguous:onu.identityAmbiguous===true,stale,checkedAt};
         return[{row,text:[row.name,row.description,row.username,row.serialNumber].map(value=>String(value).toLocaleLowerCase('id-ID')),serial:row.serialNumber.replace(/[^A-Za-z0-9]/g,'').toUpperCase()}];
       });
       indexes.set(device.id,{key,snapshot,at:now,rows:index});while(indexes.size>MAX_DEVICES)indexes.delete(indexes.keys().next().value);
     }
     for(const item of index){
+      if(options.status&&!matchesState(item.row,options.status))continue;
       if(!item.text.some(value=>value.includes(needle))&&!(serialNeedle.length>=2&&item.serial.includes(serialNeedle)))continue;
       const rank=item.serial===serialNeedle?0:item.text[0]===needle?1:item.serial.startsWith(serialNeedle)||item.text[0].startsWith(needle)?2:3;matches.push({row:item.row,rank});
     }
@@ -495,7 +498,7 @@ async function rebootOnu(data,device,serial,payload,transport={serial:liveSerial
   return {serialNumber:sn,oltId:device.id,message:'Perintah reboot ONU berhasil dikirim. Sambungan perangkat akan terputus sementara.'};
 }
 async function readOnuDescription(data,device,serial,selector={},transport={inspect:cli.inspectOnu}) {
-  if(managedDriver(device)){const sn=normalizeSerial(serial);if(!sn)throw new Error('Identitas ONU tidak valid');const snapshot=await snapshotFor(device);if(device.vendor==='hsgq'&&!vendors.capabilities(device,snapshot).rename)throw Error('Aksi HSGQ masih terkunci sampai firmware terverifikasi');const onu=selectedOnu(snapshot,sn,selector,false,device),result=await managedDriver(device).run(data,device,onu,'inspect');if(result.state==='missing')throw new Error('ONU tidak lagi terdaftar');return{serialNumber:sn,onuIndex:onu.id,description:result.description,maxLength:30};}
+  if(managedDriver(device)){const sn=normalizeSerial(serial);if(!sn)throw new Error('Identitas ONU tidak valid');const snapshot=await snapshotFor(device);if(['hsgq','zte'].includes(device.vendor)&&!vendors.capabilities(device,snapshot).rename)throw Error('Edit nama belum terverifikasi untuk model/firmware ini');const onu=selectedOnu(snapshot,sn,selector,false,device),result=await managedDriver(device).run(data,device,onu,'inspect');if(result.state==='missing')throw new Error('ONU tidak lagi terdaftar');if(typeof result.description!=='string')throw Error('Description asli ONU belum terbaca');return{serialNumber:sn,onuIndex:onu.id,description:result.description,...(device.vendor==='zte'?{name:result.name,nameEditable:true}:{}),maxLength:device.vendor==='zte'?64:30};}
   if(!vendors.canWrite(device))throw new Error('Edit description vendor ini masih terkunci sampai aksi terverifikasi');
   const sn=normalizeSerial(serial);if(!sn)throw new Error('Serial ONU tidak valid');
   const snapshot=await snapshotFor(device),onu=selectedOnu(snapshot,sn,selector);
@@ -508,10 +511,10 @@ async function readOnuDescription(data,device,serial,selector={},transport={insp
   if(description===null||description.length>128)throw new Error('Description asli ONU belum terbaca. Coba kembali sebelum mengubah nama.');
   return {serialNumber:sn,onuIndex:String(onu.id),description};
 }
-async function renameOnu(data,device,serial,payload,transport={serial:liveSerial,rename:cli.renameOnu}) {
+async function renameOnu(data,device,serial,payload,transport={serial:liveSerial,rename:cli.renameOnu},options={}) {
   if(managedDriver(device)){
-    const sn=normalizeSerial(serial);if(!sn||normalizeSerial(payload.serialNumber)!==sn)throw new Error('Konfirmasi identitas ONU wajib sesuai');const snapshot=await snapshotFor(device);if(device.vendor==='hsgq'&&!vendors.capabilities(device,snapshot).rename)throw Error('Aksi HSGQ masih terkunci sampai firmware terverifikasi');const onu=selectedOnu(snapshot,sn,payload,false,device),result=await managedDriver(device).run(data,device,onu,'rename',payload),next={...snapshot,onus:snapshot.onus.map(row=>row.id===onu.id?{...row,name:result.description}:row)},key=cacheKey(device);
-    remember(cache,key,next);if(redis.enabled())try{await redis.set(key,JSON.stringify(next),86400);}catch{}return{serialNumber:sn,description:result.description,confirmed:true,message:'Nama ONU diperbarui dan hasilnya terverifikasi.'};
+    const sn=normalizeSerial(serial);if(!sn||normalizeSerial(payload.serialNumber)!==sn)throw new Error('Konfirmasi identitas ONU wajib sesuai');const snapshot=await snapshotFor(device);if(['hsgq','zte'].includes(device.vendor)&&!vendors.capabilities(device,snapshot).rename)throw Error('Edit nama belum terverifikasi untuk model/firmware ini');const onu=selectedOnu(snapshot,sn,payload,false,device),result=await managedDriver(device).run(data,device,onu,'rename',payload,options),next={...snapshot,onus:snapshot.onus.map(row=>row.id===onu.id?{...row,name:device.vendor==='zte'?result.name:result.description,...(device.vendor==='zte'?{description:result.description,nameCheckedAt:new Date().toISOString(),nativeName:result.name,nativeNameAt:new Date().toISOString()}: {})}:row)},key=cacheKey(device);
+    remember(cache,key,next);if(redis.enabled())try{await redis.set(key,JSON.stringify(next),86400);}catch{}return{serialNumber:sn,description:result.description,...(device.vendor==='zte'?{name:result.name}:{}),confirmed:true,message:'Nama ONU tersimpan dan terverifikasi.'};
   }
   if(!vendors.canWrite(device))throw new Error('Edit description vendor ini masih terkunci sampai aksi terverifikasi');
   const sn=normalizeSerial(serial),description=cli.description(payload.description);

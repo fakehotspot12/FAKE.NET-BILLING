@@ -14,6 +14,11 @@ test('name and partial serial search crosses OLTs/PONs without requiring their p
 test('full hexadecimal GPON serials and formatted MACs match canonical inventory identities',async()=>{
  const f=fixture();for(const[search,expected]of[['48575443aabbccdd','HWTCAABBCCDD'],['aa:bb:cc:dd:ee:ff','AABBCCDDEEFF'],['aabb.ccdd.eeff','AABBCCDDEEFF']]){const result=await olt.searchOnus(f.data,f.user,{search},f.helpers);assert.equal(result.total,1);assert.equal(result.onus[0].serialNumber,expected);}
 });
+test('global status filters match cached condition and optical data without live device queries',async()=>{
+ const f=fixture();f.snapshots.a.onus[0].rxPower=-29;f.snapshots.a.onus[0].distance=1234;
+ const online=await olt.searchOnus(f.data,f.user,{search:'budi',status:'online'},f.helpers);assert.equal(online.total,1);assert.equal(online.onus[0].rxPower,-29);assert.equal(online.onus[0].distance,1234);
+ assert.equal((await olt.searchOnus(f.data,f.user,{search:'budi',status:'high-rx'},f.helpers)).total,1);assert.equal((await olt.searchOnus(f.data,f.user,{search:'budi',status:'dying-gasp'},f.helpers)).total,1);assert.equal((await olt.searchOnus(f.data,f.user,{search:'budi',status:'los'},f.helpers)).total,0);
+});
 test('NAS locks are applied before any inventory read and never leak counts or rows from other NAS',async()=>{
  const f=fixture(),user=auth.publicUser({id:'tech',role:'technician',lockedNasIds:['n1']}),allowed=await olt.searchOnus(f.data,user,{search:'budi'},f.helpers);assert.equal(allowed.total,1);assert.equal(allowed.searchedDevices,1);assert.equal(f.reads(),1);assert.equal(allowed.onus[0].oltId,'a');
  const denied=await olt.searchOnus(f.data,user,{search:'budi',nasId:'n2'},f.helpers);assert.equal(denied.total,0);assert.equal(denied.searchedDevices,0);assert.equal(f.reads(),1);

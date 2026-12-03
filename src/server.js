@@ -3217,9 +3217,11 @@ function radiusStatusResolver(data = {}) {
   return {
     byKey,
     statusForCustomer(customer = {}) {
+      if(data.settings?.radius?.preserveRouterIdentity===true){const user=radiusUserForCustomer(data,customer);return user?strongestCustomerStatus(customer.status,radiusStatusForCustomer(user)):normalizeCustomerStatusLocal(customer.status);}
       return strongestForKeys([customer.status], customerKeys(customer));
     },
     statusForInvoice(invoice = {}, customer = {}) {
+      if(data.settings?.radius?.preserveRouterIdentity===true){const linked=customer.id?customer:(data.customers||[]).find(row=>row.id===invoice.customerId),user=linked&&radiusUserForCustomer(data,linked);return strongestCustomerStatus(linked?.status,invoice.customerStatus,user?radiusStatusForCustomer(user):'');}
       return strongestForKeys([customer.status, invoice.customerStatus], [
         invoice.customerId,
         invoice.username,
@@ -3235,6 +3237,12 @@ function radiusStatusResolver(data = {}) {
 }
 
 function findCustomerForRadiusUser(data = {}, radiusUser = {}) {
+  if (data.settings?.radius?.preserveRouterIdentity === true) {
+    const rows=data.customers||[],linked=rows.find(row=>row.id===radiusUser.customerId)||rows.find(row=>row.radiusUserId===radiusUser.id);
+    if(linked)return linked;
+    const matches=rows.filter(row=>row.username===radiusUser.username);
+    return matches.length===1?matches[0]:null;
+  }
   const candidates = [
     radiusUser.customerId,
     radiusUser.id,
@@ -3810,6 +3818,26 @@ function resolveGenieAcsNas(data = {}, row = {}, radiusUser = {}) {
 
   const activeSiteNas = entries.filter((nas) => nas.active !== false && nas.source === 'site');
   return activeSiteNas.length === 1 ? activeSiteNas[0] : {};
+}
+
+function genieAcsNasScope(data, user) {
+  const ids = userLockedNasIds(user);
+  return !ids.length || ids.includes('all') ? null : new Set(resolveUserLockedNasList(data, user).map(nas => nas.id));
+}
+
+function filterGenieAcsNasRows(data, user, rows) {
+  const allowed = genieAcsNasScope(data, user);
+  return allowed ? rows.filter(row => allowed.has(row.nasId)) : rows;
+}
+
+async function assertGenieAcsDeviceScope(context, deviceId) {
+  if (!genieAcsNasScope(context.data, context.user)) return;
+  const device = await genieAcs.getDevice(context.data.settings || {}, deviceId);
+  if (device?.id === deviceId) {
+    const rows = await enrichGenieAcsRowsWithLocalData(context.data, [device]);
+    if (filterGenieAcsNasRows(context.data, context.user, rows).length === 1) return;
+  }
+  throw Object.assign(new Error('Perangkat GenieACS di luar kewenangan NAS'), { status: 403 });
 }
 
 async function enrichGenieAcsRowsWithLocalData(data = {}, rows = [], period = currentPeriod()) {
@@ -4669,7 +4697,9 @@ function indexedRadiusUserLookup(dataOrUsers = {}) {
   const users = Array.isArray(dataOrUsers)
     ? dataOrUsers
     : (Array.isArray(dataOrUsers.radiusUsers) ? dataOrUsers.radiusUsers : []);
+  const preserveRouterIdentity=dataOrUsers.settings?.radius?.preserveRouterIdentity===true||users.some(user=>user.preserveRouterIdentity===true);
   const lookup = {
+    preserveRouterIdentity,
     byCustomerId: new Map(),
     byRadiusUserId: new Map(),
     byUsername: new Map()
@@ -4678,7 +4708,8 @@ function indexedRadiusUserLookup(dataOrUsers = {}) {
     const entry = indexedRadiusUserLookupEntry(user, index);
     addIndexedRadiusUserLookup(lookup.byCustomerId, user.customerId, entry);
     addIndexedRadiusUserLookup(lookup.byRadiusUserId, user.id, entry);
-    addIndexedRadiusUserLookup(lookup.byUsername, user.username, entry, true);
+    if(preserveRouterIdentity){if(user.username&&!lookup.byUsername.has(user.username))lookup.byUsername.set(user.username,entry);}
+    else addIndexedRadiusUserLookup(lookup.byUsername, user.username, entry, true);
   });
   return lookup;
 }
@@ -4694,6 +4725,7 @@ function firstIndexedRadiusUser(entries = []) {
 
 function indexedRadiusUserForCustomer(lookup = {}, customer = {}) {
   if (!customer?.id && !customer?.username && !customer?.radiusUserId) return null;
+  if(lookup.preserveRouterIdentity)return lookup.byCustomerId?.get(String(customer.id||''))?.user||lookup.byRadiusUserId?.get(String(customer.radiusUserId||''))?.user||lookup.byUsername?.get(String(customer.username||''))?.user||null;
   return firstIndexedRadiusUser([
     lookup.byCustomerId?.get(String(customer.id || '').trim()),
     lookup.byRadiusUserId?.get(String(customer.radiusUserId || '').trim()),
@@ -4830,8 +4862,24 @@ function radiusUserNas(data = {}, user = {}, profile = {}, session = null) {
 
 function radiusProfileRowsLocal(data = {}, serviceType = 'pppoe') {
   const hotspotPackages = data.settings?.hotspotVoucherOnline?.packages || {};
-  return (data.radiusProfiles || [])
-    .filter((profile) => profile.serviceType === serviceType)
+  const profiles = (data.radiusProfiles || []).filter((profile) => profile.serviceType === serviceType);
+  const userCounts = new Map(profiles.map((profile) => [profile.id, {
+    userCount: 0,
+    activeUserCount: 0,
+    suspendedUserCount: 0,
+    terminatedUserCount: 0
+  }]));
+  for (const user of data.radiusUsers || []) {
+    if (user.serviceType !== serviceType) continue;
+    const counts = userCounts.get(user.profileId);
+    if (!counts) continue;
+    counts.userCount += 1;
+    const status = radiusUiStatus(user.status);
+    if (status === 'active') counts.activeUserCount += 1;
+    else if (status === 'suspend') counts.suspendedUserCount += 1;
+    else if (status === 'terminate') counts.terminatedUserCount += 1;
+  }
+  return profiles
     .map((profile) => {
       const online = serviceType === 'hotspot' && hotspotPackages[profile.id] && typeof hotspotPackages[profile.id] === 'object'
         ? hotspotPackages[profile.id]
@@ -4839,6 +4887,7 @@ function radiusProfileRowsLocal(data = {}, serviceType = 'pppoe') {
       const onlineNas = online.nasId ? radiusFindNas(data, online.nasId) : null;
       return {
         id: profile.id,
+        ...userCounts.get(profile.id),
         name: profile.name,
         group: profile.groupName || profile.name || (serviceType === 'hotspot' ? 'Hotspot' : 'PPP-DHCP'),
         groupName: profile.groupName || profile.name || '',
@@ -11659,6 +11708,7 @@ function syncCustomerToRadiusActive(data = {}, customer = {}, actor = {}, option
 function radiusUserForCustomer(data = {}, customer = {}, lookup = null) {
   if (!customer?.id && !customer?.username && !customer?.radiusUserId) return null;
   if (lookup) return indexedRadiusUserForCustomer(lookup, customer);
+  if(data.settings?.radius?.preserveRouterIdentity===true){const rows=data.radiusUsers||[];return rows.find(row=>row.customerId===customer.id)||rows.find(row=>row.id===customer.radiusUserId)||rows.find(row=>row.username===customer.username)||null;}
   const username = String(customer.username || '').trim().toLowerCase();
   return (data.radiusUsers || []).find((item) => {
     return item.customerId === customer.id
@@ -12207,6 +12257,7 @@ function billingTemporaryActivationOperation(data, payload, actor, now = new Dat
 }
 
 function standaloneBillingAutomation(data = {}, actor = { username: 'billing-auto', name: 'Billing Auto' }, runtime = {}) {
+  if (data.settings?.billing?.migrationHold === true) return { created: [], invoiceIssuedInvoices: [], reminderInvoices: [], isolatedUsers: [], terminatedUsers: [], activatedUsers: [], voucherExpirations: { removed: [], updated: [], notices: [] }, skipped: true, reason: 'billing-migration-hold' };
   if (!standaloneMode(data)) return { created: [], invoiceIssuedInvoices: [], reminderInvoices: [], isolatedUsers: [], terminatedUsers: [], activatedUsers: [], voucherExpirations: { removed: [], updated: [], notices: [] } };
   const settings = data.settings?.billing || {};
   const now = runtime.now instanceof Date ? runtime.now : new Date();
@@ -14582,6 +14633,7 @@ function runtimeSearchDataSignature(data = {}, collections = []) {
   return runtimeDataSignature(data, collections);
 }
 
+const runtimeSearchInflight = new Map();
 async function runtimeSearchCachedPayload(authContext = {}, namespace = '', url = {}, collections = [], producer = async () => ({}), options = {}) {
   if (!runtimeSearchRequestEnabled(url, options)) {
     return producer();
@@ -14594,9 +14646,17 @@ async function runtimeSearchCachedPayload(authContext = {}, namespace = '', url 
   ].join('|'));
   const cached = await runtimeJsonCacheGet(key);
   if (cached) return cached;
-  const payload = await producer();
-  await runtimeJsonCacheSet(key, payload, runtimeSearchCacheTtlSeconds(namespace));
-  return payload;
+  const pending = options.coalesce === true ? runtimeSearchInflight : null;
+  if (pending?.has(key)) return pending.get(key);
+  const operation = (async () => {
+    const payload = await producer();
+    await runtimeJsonCacheSet(key, payload, runtimeSearchCacheTtlSeconds(namespace));
+    return payload;
+  })();
+  const tracked = pending && pending.size < 64;
+  if (tracked) pending.set(key, operation);
+  try { return await operation; }
+  finally { if (tracked && pending.get(key) === operation) pending.delete(key); }
 }
 
 function monthlyTransactionsBaseSignature(data = {}, period = currentPeriod(), user = {}) {
@@ -15633,6 +15693,7 @@ function localManualInvoicePreview(data = {}, customer = {}, subPeriod = 1) {
 }
 
 function createLocalManualInvoice(data = {}, customer = {}, subPeriod = 1, actor = {}, options = {}) {
+  if (data.settings?.billing?.migrationHold === true) throw new Error('Penagihan ditahan selama pelengkapan data migrasi');
   const preview = localManualInvoicePreview(data, customer, subPeriod);
   const conflicts = (preview.coveredPeriods || []).filter((period) => {
     return customerInvoiceCoverage(data, customer.id).has(period);
@@ -16276,6 +16337,7 @@ function ensurePaymentPaidInvoiceLinkText(text = '', values = {}) {
 }
 
 function queueInvoiceWaMessage(data = {}, invoice = {}, type = 'paymentReminder', actor = {}, options = {}) {
+  if (data.settings?.billing?.migrationHold === true) return null;
   const settings = data.settings?.waGateway || {};
   const billingSettings = data.settings?.billing || {};
   const notificationAllowed = type === 'paymentReminder'
@@ -18548,6 +18610,18 @@ async function ensureStartupData() {
   }
 }
 
+async function sendOltZteRequest(req,res,context,device,input,resource,perform){
+  if(input.queued!==true){const value=await perform(context,device);sendJson(res,value.status,value.body);return;}
+  const requests=require('./olt-zte-requests'),pnp=require('./olt-zte-pnp'),oltId=device.id,signature=pnp.signature(device),actorId=context.user.id;
+  const owner={actorId,oltId,session:auth.sessionFingerprint(auth.getSessionId(req))};
+  const current=async()=>{const data=await loadStore(),user=auth.requestUser(req,data,{refresh:false}),latest=oltMonitor.deviceRows(data).find(row=>row.id===oltId&&row.vendor==='zte');
+    if(!user||user.id!==actorId)throw Object.assign(Error('Sesi login berakhir. Baca ulang ONU setelah login.'),{status:401});
+    if(!latest||!(['onu-settings','onu-acs','bridge','bandwidth'].includes(resource)?pnp.canConfigure:pnp.canManage)(data,latest,user))throw Object.assign(Error('Akses OLT sudah berubah'),{status:403});
+    if(pnp.signature(latest)!==signature)throw Object.assign(Error('Koneksi OLT berubah. Baca ulang sebelum melanjutkan.'),{status:409});return{data,user,device:latest};};
+  const receipt=requests.submit({...owner,resource,input,validate:current,ready:async()=>!require('./olt-terminal').isOpen(oltId)&&!require('./olt-zte-registration').isBusy(oltId)&&!require('./olt-zte-bridge').isBusy(oltId)&&!require('./olt-zte-bandwidth').isBusy(oltId)&&!require('./olt-pon').isBusy?.(oltId),perform:async()=>{const latest=await current();return perform(latest,latest.device);}});
+  sendJson(res,202,{queuedRequest:receipt});
+}
+
 async function requirePermission(req, res, permission) {
   const data = await requestStore(req);
   const user = auth.requestUser(req, data);
@@ -18560,7 +18634,7 @@ async function requirePermission(req, res, permission) {
     return null;
   }
   const oltTarget=String(req.url||'').split('?')[0].match(/^\/api\/monitoring\/olt\/([^/]+)(?:\/([^/]+))?/);
-  if(!['GET','HEAD'].includes(req.method)&&oltTarget&&oltTarget[2]!=='terminal'&&require('./olt-terminal').isOpen(oltTarget[1])){
+  if(!['GET','HEAD'].includes(req.method)&&oltTarget&&oltTarget[2]!=='terminal'&&!['onu-settings','onu-acs','bridge','bandwidth'].includes(oltTarget[2])&&require('./olt-terminal').isOpen(oltTarget[1])){
     sendJson(res,409,{error:'Terminal OLT masih terbuka. Tutup terminal sebelum menjalankan aksi lain.'});return null;
   }
   return { data, user };
@@ -20086,21 +20160,24 @@ let oltResourceTimer = null;
 let oltRegistrationController = null, oltRegistrationEvents = null;
 let oltManagementCleanupController=null,oltManagementCleanupTurn=0;
 function startOltManagementCleanup(){
-  const cleanup=require('./olt-zte-management-cleanup'),vlans=require('./olt-zte-vlan-sync'),urls=require('./olt-zte-url-sync'),huawei=require('./olt-zte-huawei-iphost'),enabled=data=>!MIGRATION_MODE&&(data.oltDevices||[]).some(device=>cleanup.pending(device)||urls.pending(device)||huawei.pending(device)||vlans.jobs(device).some(job=>vlans.pending(device,job)));
+  const cleanup=require('./olt-zte-management-cleanup'),vlans=require('./olt-zte-vlan-sync'),urls=require('./olt-zte-url-sync'),huawei=require('./olt-zte-huawei-iphost'),freshManagement=require('./olt-zte-new-management'),enabled=data=>!MIGRATION_MODE&&(data.oltDevices||[]).some(device=>freshManagement.pending(device)||cleanup.pending(device)||urls.pending(device)||huawei.pending(device)||vlans.jobs(device).some(job=>vlans.pending(device,job)));
   if(!enabled(peekStore()||{}))return;
   if(!oltManagementCleanupController)oltManagementCleanupController=require('./olt-registration-scheduler').create({load:loadStore,enabled,tick:async data=>{
-    const options={validate:async(device,id,actor,target)=>{const fresh=await loadStore(),current=oltMonitor.deviceRows(fresh).find(row=>row.id===device.id),job=current&&vlans.jobs(current).find(row=>row.id===id),urlJob=current&&urls.current(current)?.id===id,huaweiJob=current&&huawei.current(current)?.id===id,valid=huaweiJob?huawei.pending(current)&&target&&require('./olt-onu-policy').get(current,target.serialNumber).acs==='inherit'&&require('./olt-onu-policy').get(current,target.serialNumber).services==='inherit':urlJob?urls.pending(current):job?vlans.pending(current,job):current?.onuManagementCleanup?.id===id&&cleanup.pending(current);if(!current||!valid||cleanup.connection(current)!==cleanup.connection(device)||!require('./olt-zte-pnp').canManage(fresh,current,actor))throw Error('Izin atau pengaturan otomasi berubah; perubahan ditahan');},
-      persist:async(device,id,item)=>{await mutate(store=>{const current=oltMonitor.deviceRows(store).find(row=>row.id===device.id),job=current&&vlans.jobs(current).find(row=>row.id===id),urlJob=current&&urls.current(current)?.id===id?urls.current(current):null,huaweiJob=current&&huawei.current(current)?.id===id?huawei.current(current):null,actor=(store.users||[]).find(row=>row.id===(huaweiJob?.actorId||urlJob?.actorId||job?.actorId||current?.onuManagementCleanup?.actorId));if(!current||cleanup.connection(current)!==cleanup.connection(device)||!require('./olt-zte-pnp').canManage(store,current,actor))throw Error('Izin atau koneksi otomasi berubah');(huaweiJob?huawei:urlJob?urls:job?vlans:cleanup).record(current,id,item);if(item.status==='running'||item.status==='applied'||item.applied||item.removed)addActivity(store,'monitoring',item.message,{action:huaweiJob?'olt-huawei-iphost':urlJob?'olt-url-sync':job?'olt-vlan-sync':'olt-iphost-cleanup',oltId:device.id,userId:actor.id,serialNumber:item.serialNumber,address:item.address,status:item.status});},{collections:['activity'],includeCore:true});}};
-    const modules=[vlans,cleanup,urls,huawei];for(let i=0;i<modules.length;i++){const index=(oltManagementCleanupTurn+i)%modules.length,result=await modules[index].tick(data,options);if(result.processed||result.waiting){oltManagementCleanupTurn=(index+1)%modules.length;return result;}}return{processed:0};
+    const options={validate:async(device,id,actor,target)=>{const fresh=await loadStore(),current=oltMonitor.deviceRows(fresh).find(row=>row.id===device.id),job=current&&vlans.jobs(current).find(row=>row.id===id),urlJob=current&&urls.current(current)?.id===id,huaweiJob=current&&huawei.current(current)?.id===id,newJob=current&&freshManagement.current(current)?.items.find(row=>row.id===id),valid=newJob?freshManagement.allowed(current,newJob)&&newJob.status==='running':huaweiJob?huawei.pending(current)&&target&&require('./olt-onu-policy').get(current,target.serialNumber).acs==='inherit'&&require('./olt-onu-policy').get(current,target.serialNumber).services==='inherit':urlJob?urls.pending(current):job?vlans.pending(current,job):current?.onuManagementCleanup?.id===id&&cleanup.pending(current);if(!current||!valid||cleanup.connection(current)!==cleanup.connection(device)||!require('./olt-zte-pnp').canManage(fresh,current,actor))throw Error('Izin atau pengaturan otomasi berubah; perubahan ditahan');},
+      persist:async(device,id,item)=>{await mutate(store=>{const current=oltMonitor.deviceRows(store).find(row=>row.id===device.id),job=current&&vlans.jobs(current).find(row=>row.id===id),urlJob=current&&urls.current(current)?.id===id?urls.current(current):null,huaweiJob=current&&huawei.current(current)?.id===id?huawei.current(current):null,newJob=current&&freshManagement.current(current)?.items.find(row=>row.id===id),actor=(store.users||[]).find(row=>row.id===(newJob?.actorId||huaweiJob?.actorId||urlJob?.actorId||job?.actorId||current?.onuManagementCleanup?.actorId));if(!current||cleanup.connection(current)!==cleanup.connection(device)||!require('./olt-zte-pnp').canManage(store,current,actor)||newJob&&(!freshManagement.allowed(current,newJob)||newJob.serialNumber!==item.serialNumber||newJob.address!==item.address))throw Error('Izin atau koneksi otomasi berubah');(newJob?freshManagement:huaweiJob?huawei:urlJob?urls:job?vlans:cleanup).record(current,id,item);if(item.status==='running'||item.status==='applied'||item.applied||item.removed)addActivity(store,'monitoring',item.message,{action:newJob?'olt-new-onu-management':huaweiJob?'olt-huawei-iphost':urlJob?'olt-url-sync':job?'olt-vlan-sync':'olt-iphost-cleanup',oltId:device.id,userId:actor.id,serialNumber:item.serialNumber,address:item.address,status:item.status});},{collections:['activity'],includeCore:true});}};
+    const modules=[vlans,cleanup,urls,huawei,freshManagement];for(let i=0;i<modules.length;i++){const index=(oltManagementCleanupTurn+i)%modules.length,result=await modules[index].tick(data,options);if(result.processed||result.waiting){oltManagementCleanupTurn=(index+1)%modules.length;return result;}}return{processed:0};
   },onError:error=>console.error('Otomasi ONU ditahan: '+error.message),intervalMs:10000,minimumMs:3000});
   oltManagementCleanupController.start();
 }
 async function persistOltRegistration(device,job){
   await mutate(store=>{const registration=require('./olt-zte-registration'),current=oltMonitor.deviceRows(store).find(row=>row.id===device.id),actor=(store.users||[]).find(row=>row.id===job.actorId),pnp=require('./olt-zte-pnp');
-    if(!current||pnp.signature(current)!==pnp.signature(device)||!pnp.canManage(store,current,actor)||job.presetRevision&&pnp.presets(current)[job.ponKey]?.revision!==job.presetRevision||job.catalogueRevision&&require('./olt-zte-catalogue').selectionRevision(current)!==job.catalogueRevision)throw Error('Izin, preset atau katalog OLT berubah; registrasi ditahan');
+    const previous=current&&registration.jobs(current).find(row=>row.id===job.id&&row.actorId===job.actorId&&row.serialNumber===job.serialNumber&&row.ponKey===job.ponKey),terminalHold=job.status==='held'&&Boolean(previous);
+    if(!current||registration.connection(current)!==registration.connection(device)||!terminalHold&&(pnp.signature(current)!==pnp.signature(device)||!pnp.canManage(store,current,actor)||job.presetRevision&&pnp.presets(current)[job.ponKey]?.revision!==job.presetRevision||job.catalogueRevision&&require('./olt-zte-catalogue').selectionRevision(current)!==job.catalogueRevision))throw Error('Izin, preset atau katalog OLT berubah; registrasi ditahan');
     if(job.automatic&&job.status!=='held'&&registration.settings(current)[job.ponKey]?.enabled!==true)throw Error('Registrasi otomatis dinonaktifkan; proses lanjutan ditahan');
+    if(job.automatic&&job.status!=='held')require('./olt-onu-policy').assertAutomation(current,job.serialNumber);
     if(job.automatic===false&&job.status!=='held'&&registration.settings(current)[job.ponKey]?.enabled===true)throw Error('PON beralih otomatis; registrasi manual ditahan');
-    registration.record(current,job);require('./olt-zte-huawei-iphost').registered(current,job,actor);addActivity(store,'monitoring',job.message||'Proses registrasi ONU',{action:'olt-onu-registration',oltId:device.id,userId:actor.id,jobId:job.id,serialNumber:job.serialNumber,ponKey:job.ponKey,status:job.status});
+    if(terminalHold)job={...previous,status:'held',message:job.message,diagnostic:job.diagnostic||previous.diagnostic,...(previous.recovery?{recovery:{...previous.recovery,pending:false}}:{})};
+    registration.record(current,job);require('./olt-zte-huawei-iphost').registered(current,job,actor);require('./olt-zte-new-management').registered(current,job,actor);addActivity(store,'monitoring',job.message||'Proses registrasi ONU',{action:'olt-onu-registration',oltId:device.id,userId:actor?.id||job.actorId,jobId:job.id,serialNumber:job.serialNumber,ponKey:job.ponKey,status:job.status});
   },{collections:['activity'],includeCore:true});
   if(job.status==='verified'&&server.listening){startOltManagementCleanup();const data=await loadStore(),latest=oltMonitor.deviceRows(data).find(row=>row.id===device.id);if(latest)try{oltMonitor.requestRefresh(data,latest,{allowZteDevRead:MIGRATION_MODE});}catch{}}
 }
@@ -20767,6 +20844,7 @@ function publicPaymentCheckoutPayload(checkout = {}) {
 }
 
 async function createTripayCheckout(data = {}, params = {}) {
+  if (data.settings?.billing?.migrationHold === true) throw new Error('Penagihan ditahan selama pelengkapan data migrasi');
   const settings = data.settings?.paymentGateway || {};
   const tripay = settings.tripay || {};
   const merchantCode = String(tripay.merchantCode || '').trim();
@@ -21033,6 +21111,21 @@ async function handlePaymentGatewayWebhook(req, res, url) {
 async function handleApi(req, res, url) {
   const method = req.method || 'GET';
   const pathname = require('./ticket-reference').apiPath(url.pathname);
+  if (!req.genieAcsAuthorizationBound && /^\/api\/genieacs\/devices(?:\/|$)/.test(pathname)) {
+    req.genieAcsAuthorizationBound = true;
+    const initial = await requestStore(req), actor = auth.requestUser(req, initial, { refresh: false });
+    const expected = genieAcs.normalizeSettings(initial.settings || {});
+    const permission = ['GET', 'HEAD'].includes(method) || pathname.endsWith('/client-counts') ? 'genieacs:read' : 'genieacs:write';
+    return genieAcs.withRequestAuthorization(async (cfg, nativePath) => {
+      const data = await loadStore(), user = auth.requestUser(req, data, { refresh: false });
+      if (!user || user.id !== actor?.id) throw Object.assign(new Error('Sesi login berakhir'), { status: 401 });
+      if (!auth.hasPermission(user, permission)) throw Object.assign(new Error('Izin GenieACS telah berubah'), { status: 403 });
+      const current = genieAcs.normalizeSettings(data.settings || {});
+      if (cfg.baseUrl !== current.baseUrl || cfg.token !== current.token || expected.baseUrl !== current.baseUrl || expected.token !== current.token) throw Object.assign(new Error('Koneksi GenieACS berubah; baca ulang perangkat'), { status: 409 });
+      const target = nativePath.match(/^\/devices\/([^/]+)(?:\/|$)/);
+      if (target) await assertGenieAcsDeviceScope({ data, user }, decodeURIComponent(target[1]));
+    }, () => handleApi(req, res, url));
+  }
 
   if (method === 'GET' && pathname === '/api/health') {
     sendJson(res, 200, { ok: true });
@@ -21115,7 +21208,7 @@ async function handleApi(req, res, url) {
   }
 
   if (method === 'POST' && pathname === '/api/license/activate') {
-    const payload = await readBody(req);
+    const payload = await readBody(req, 16384);
     const key = String(payload.licenseKey || payload.key || '').trim();
     const validation = license.validateLicenseKey(key);
     if (!validation.ok) {
@@ -21177,7 +21270,7 @@ async function handleApi(req, res, url) {
   }
 
   if (method === 'POST' && pathname === '/api/public/hotspot-voucher-orders') {
-    const payload = await readBody(req);
+    const payload = await readBody(req, 16384);
     if (!enforcePublicVoucherOrderRateLimit(req, res, payload.whatsapp || payload.phone || '')) return;
     try {
       const { data, result } = await mutate((store) => {
@@ -23066,11 +23159,13 @@ async function handleApi(req, res, url) {
     const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit') || 100) || 100));
     const refresh = url.searchParams.get('refresh') === '1';
     try {
-      const payload = await genieAcs.recentPendingDevices(authContext.data.settings || {}, {
-        hours,
-        limit,
-        refresh
-      });
+      const payload = await runtimeSearchCachedPayload(authContext, 'genieacs-recent-pending-v2', url, ['customers', 'radiusUsers', 'monitoringTargets'], async () => {
+        const value = await genieAcs.recentPendingDevices(authContext.data.settings || {}, { hours, limit, refresh });
+        if (!genieAcsNasScope(authContext.data, authContext.user)) return value;
+        const rows = await enrichGenieAcsRowsWithLocalData(authContext.data, value.devices || []);
+        const devices = filterGenieAcsNasRows(authContext.data, authContext.user, rows);
+        return { ...value, devices, summary: { ...value.summary, total: devices.length, scanned: devices.length } };
+      }, { force: true, coalesce: true });
       sendJson(res, 200, payload);
     } catch (error) {
       sendJson(res, 200, {
@@ -23096,11 +23191,12 @@ async function handleApi(req, res, url) {
     try {
       const responsePayload = await runtimeSearchCachedPayload(
         authContext,
-        'genieacs-devices',
+        'genieacs-devices-v2',
         url,
         ['customers', 'radiusUsers', 'monitoringTargets'],
         async () => {
-          const sourcePagination = !nas || nas.toLowerCase() === 'all';
+          const restricted = genieAcsNasScope(authContext.data, authContext.user);
+          const sourcePagination = !restricted && (!nas || nas.toLowerCase() === 'all');
           const payload = await genieAcs.listDevices(authContext.data.settings || {}, {
             page: sourcePagination ? page : 1,
             limit: sourcePagination ? limit : 'all',
@@ -23108,18 +23204,23 @@ async function handleApi(req, res, url) {
             status,
             redaman,
             refresh,
-            sourcePagination
+            sourcePagination,
+            identityRead: Boolean(restricted)
           });
           const enrichedRows = await enrichGenieAcsRowsWithLocalData(authContext.data, payload.rows || [], currentPeriod());
-          const filteredRows = sourcePagination ? enrichedRows : genieAcs.filterRowsByNas(enrichedRows, nas);
+          const scopedRows = filterGenieAcsNasRows(authContext.data, authContext.user, enrichedRows);
+          const filteredRows = sourcePagination ? scopedRows : genieAcs.filterRowsByNas(scopedRows, nas);
           const pagination = sourcePagination
             ? (payload.pagination || paginationPayload(page, limit, filteredRows.length))
             : paginationPayload(page, limit, filteredRows.length);
           const offset = sourcePagination ? 0 : (pagination.page - 1) * limit;
           const rows = (sourcePagination ? filteredRows : filteredRows.slice(offset, offset + limit))
             .map(genieAcsDeviceWithoutWifiPasswords);
+          const rx = restricted ? filteredRows.map(row => row.rxPowerValue).filter(Number.isFinite) : [];
+          const rxAverage = rx.length ? rx.reduce((sum, value) => sum + value, 0) / rx.length : null;
           const nasOptions = freeradius.radiusNasEntries(authContext.data, { includeUnconfigured: true })
             .filter((item) => item.active !== false)
+            .filter((item) => !restricted || restricted.has(item.id))
             .map((item) => ({
               value: item.id,
               label: item.name || item.address || item.id
@@ -23129,15 +23230,28 @@ async function handleApi(req, res, url) {
             ...payload,
             rows,
             nasOptions,
+            ...(restricted ? { autoRefresh: genieAcs._internal.queueVirtualParameterAutoRefresh(authContext.data.settings || {}, rows, { refresh }) } : {}),
             summary: {
-              ...(payload.summary || {}),
+              ...(restricted ? {
+                total: filteredRows.length,
+                online: filteredRows.filter(row => row.online === true || row.status === 'online').length,
+                offline: filteredRows.filter(row => row.online !== true && row.status !== 'online').length,
+                redamanCount: rx.length,
+                redamanHighCount: rx.filter(value => value <= -26.5).length,
+                redamanGoodCount: rx.filter(value => value > -18).length,
+                redamanNormalCount: rx.filter(value => value > -26.5 && value <= -18).length,
+                redamanHighThreshold: -26.5,
+                redamanHighThresholdText: '-26,5 dBm',
+                redamanAverage: rxAverage,
+                redamanAverageText: rxAverage === null ? '-' : rxAverage.toLocaleString('id-ID', { minimumFractionDigits: 1, maximumFractionDigits: 2 }) + ' dBm'
+              } : payload.summary || {}),
               filtered: sourcePagination ? Number(payload.pagination?.total || filteredRows.length) : filteredRows.length
             },
             pagination,
             settings: publicGenieAcsSettings(authContext.data.settings || {})
           };
         },
-        { force: true }
+        { force: true, coalesce: true }
       );
       sendJson(res, 200, responsePayload);
     } catch (error) {
@@ -23180,7 +23294,11 @@ async function handleApi(req, res, url) {
     }
     try {
       const counts = await genieAcs.getClientCounts(authContext.data.settings || {}, ids, {
-        refresh: payload.refresh === true
+        refresh: payload.refresh === true,
+        authorizeDevice: genieAcsNasScope(authContext.data, authContext.user) ? async device => {
+          const rows = await enrichGenieAcsRowsWithLocalData(authContext.data, [device]);
+          return filterGenieAcsNasRows(authContext.data, authContext.user, rows).length === 1;
+        } : undefined
       });
       sendJson(res, 200, { ok: true, counts });
     } catch (error) {
@@ -23228,7 +23346,7 @@ async function handleApi(req, res, url) {
         settings: publicGenieAcsSettings(data.settings || {})
       });
     } catch (error) {
-      sendJson(res, 400, { ok: false, error: error.message || 'Setting GenieACS gagal disimpan' });
+      sendJson(res, [401,403,409].includes(error.status) ? error.status : 400, { ok: false, error: error.message || 'Setting GenieACS gagal disimpan' });
     }
     return;
   }
@@ -23236,7 +23354,7 @@ async function handleApi(req, res, url) {
   if (method === 'POST' && pathname === '/api/genieacs/devices/batch') {
     const authContext = await requirePermission(req, res, 'genieacs:write');
     if (!authContext) return;
-    const payload = await readBody(req);
+    const payload = await readBody(req, 16384);
     const action = String(payload.action || '').trim().toLowerCase();
     const ids = Array.isArray(payload.ids)
       ? [...new Set(payload.ids.map((id) => String(id || '').trim()).filter(Boolean))].slice(0, 50)
@@ -23287,13 +23405,14 @@ async function handleApi(req, res, url) {
     if (!authContext) return;
     const deviceId = decodeURIComponent(genieAcsWanListMatch[1]);
     try {
+      await assertGenieAcsDeviceScope(authContext, deviceId);
       const result = await genieAcs.getWanConfiguration(authContext.data.settings || {}, deviceId, {
         preferredUsername: String(url.searchParams.get('username') || '').trim(),
         refresh: url.searchParams.get('refresh') === '1'
       });
       sendJson(res, 200, result);
     } catch (error) {
-      sendJson(res, 400, { ok: false, error: error.message || 'Konfigurasi WAN GenieACS tidak bisa dibaca' });
+      sendJson(res, [401,403,409].includes(error.status) ? error.status : 400, { ok: false, error: error.message || 'Konfigurasi WAN GenieACS tidak bisa dibaca' });
     }
     return;
   }
@@ -23304,13 +23423,14 @@ async function handleApi(req, res, url) {
     if (!authContext) return;
     const deviceId = decodeURIComponent(genieAcsWifiOptionsMatch[1]);
     try {
+      await assertGenieAcsDeviceScope(authContext, deviceId);
       const result = await genieAcs.getWifiConfiguration(authContext.data.settings || {}, deviceId, {
         preferredUsername: String(url.searchParams.get('username') || '').trim(),
         refresh: url.searchParams.get('refresh') === '1'
       });
       sendJson(res, 200, result);
     } catch (error) {
-      sendJson(res, 400, { ok: false, error: error.message || 'Konfigurasi WiFi GenieACS tidak bisa dibaca' });
+      sendJson(res, [401,403,409].includes(error.status) ? error.status : 400, { ok: false, error: error.message || 'Konfigurasi WiFi GenieACS tidak bisa dibaca' });
     }
     return;
   }
@@ -23321,6 +23441,7 @@ async function handleApi(req, res, url) {
     if (!authContext) return;
     const deviceId = decodeURIComponent(genieAcsClientsMatch[1]);
     try {
+      await assertGenieAcsDeviceScope(authContext, deviceId);
       const device = await genieAcs.getClientDevice(authContext.data.settings || {}, deviceId, {
         refresh: url.searchParams.get('refresh') === '1'
       });
@@ -23328,7 +23449,7 @@ async function handleApi(req, res, url) {
       const [enriched] = await enrichGenieAcsRowsWithLocalData(authContext.data, [device], currentPeriod());
       sendJson(res, 200, { ok: true, device: genieAcsDeviceWithoutWifiPasswords(enriched || device) });
     } catch (error) {
-      sendJson(res, 400, { ok: false, error: error.message || 'Client perangkat GenieACS tidak bisa dibaca' });
+      sendJson(res, [401,403,409].includes(error.status) ? error.status : 400, { ok: false, error: error.message || 'Client perangkat GenieACS tidak bisa dibaca' });
     }
     return;
   }
@@ -23338,8 +23459,9 @@ async function handleApi(req, res, url) {
     const authContext = await requirePermission(req, res, 'genieacs:write');
     if (!authContext) return;
     const deviceId = decodeURIComponent(genieAcsWanConfigureMatch[1]);
-    const payload = await readBody(req);
+    const payload = await readBody(req, 16384);
     try {
+      await assertGenieAcsDeviceScope(authContext, deviceId);
       const result = await genieAcs.deleteWan(authContext.data.settings || {}, deviceId, payload);
       await mutate(store => addActivity(store, 'monitoring', `WAN GenieACS dihapus oleh ${authContext.user.name || authContext.user.username}`, {
         action: 'genieacs-wan-delete', deviceId, targetWan: result.targetWan, vlan: result.vlan,
@@ -23351,7 +23473,7 @@ async function handleApi(req, res, url) {
         action: 'genieacs-wan-delete', status: 'failed', deviceId, targetWan: String(payload.targetWan || ''),
         taskIds: error.taskIds || [], fault: error.fault || null, error: String(error.message || '').slice(0, 500)
       })).catch(() => {});
-      sendJson(res, 400, { ok: false, error: error.message || 'WAN gagal dihapus; periksa ulang kondisinya' });
+      sendJson(res, [401,403,409].includes(error.status) ? error.status : 400, { ok: false, error: error.message || 'WAN gagal dihapus; periksa ulang kondisinya' });
     }
     return;
   }
@@ -23359,8 +23481,9 @@ async function handleApi(req, res, url) {
     const authContext = await requirePermission(req, res, 'genieacs:write');
     if (!authContext) return;
     const deviceId = decodeURIComponent(genieAcsWanConfigureMatch[1]);
-    const payload = await readBody(req);
+    const payload = await readBody(req, 16384);
     try {
+      await assertGenieAcsDeviceScope(authContext, deviceId);
       const result = await genieAcs.configureWan(authContext.data.settings || {}, deviceId, payload);
       await mutate((store) => {
         addActivity(store, 'monitoring', `Konfigurasi WAN GenieACS dikirim oleh ${authContext.user.name || authContext.user.username}`, {
@@ -23399,7 +23522,7 @@ async function handleApi(req, res, url) {
           error: String(error.message || 'Konfigurasi WAN GenieACS gagal').slice(0, 500)
         });
       }).catch(() => {});
-      sendJson(res, 400, { ok: false, error: error.message || 'Konfigurasi WAN GenieACS gagal' });
+      sendJson(res, [401,403,409].includes(error.status) ? error.status : 400, { ok: false, error: error.message || 'Konfigurasi WAN GenieACS gagal' });
     }
     return;
   }
@@ -23410,6 +23533,7 @@ async function handleApi(req, res, url) {
     if (!authContext) return;
     const deviceId = decodeURIComponent(genieAcsDeleteMatch[1]);
     try {
+      await assertGenieAcsDeviceScope(authContext, deviceId);
       await genieAcs.deleteDevice(authContext.data.settings || {}, deviceId);
       await mutate((store) => {
         addActivity(store, 'monitoring', `GenieACS device dihapus oleh ${authContext.user.name || authContext.user.username}`, {
@@ -23419,7 +23543,7 @@ async function handleApi(req, res, url) {
       });
       sendJson(res, 200, { ok: true, message: 'Device GenieACS dihapus' });
     } catch (error) {
-      sendJson(res, 400, { ok: false, error: error.message || 'Device GenieACS gagal dihapus' });
+      sendJson(res, [401,403,409].includes(error.status) ? error.status : 400, { ok: false, error: error.message || 'Device GenieACS gagal dihapus' });
     }
     return;
   }
@@ -23430,8 +23554,9 @@ async function handleApi(req, res, url) {
     if (!authContext) return;
     const deviceId = decodeURIComponent(genieAcsDeviceActionMatch[1]);
     const action = genieAcsDeviceActionMatch[2];
-    const payload = await readBody(req);
+    const payload = await readBody(req, 16384);
     try {
+      await assertGenieAcsDeviceScope(authContext, deviceId);
       let actionResult = null;
       if (action === 'refresh') {
         actionResult = await genieAcs.refreshDevice(authContext.data.settings || {}, deviceId);
@@ -23495,7 +23620,7 @@ async function handleApi(req, res, url) {
           error: String(error.message || 'Perintah GenieACS gagal').slice(0, 500)
         });
       }).catch(() => {});
-      sendJson(res, 400, { ok: false, error: error.message || 'Perintah GenieACS gagal' });
+      sendJson(res, [401,403,409].includes(error.status) ? error.status : 400, { ok: false, error: error.message || 'Perintah GenieACS gagal' });
     }
     return;
   }
@@ -24097,7 +24222,7 @@ async function handleApi(req, res, url) {
   }
   if(pathname==='/api/monitoring/olt/search'&&method==='GET'){
     const context=await requirePermission(req,res,'olt:read');if(!context)return;
-    try{sendJson(res,200,await oltMonitor.searchOnus(context.data,context.user,{search:url.searchParams.get('search')||'',nasId:url.searchParams.get('nasId')||'',page:url.searchParams.get('page')||'1'}),{'Cache-Control':'private, no-store'});}catch(error){sendJson(res,error.status||400,{error:error.message||'Pencarian ONU belum tersedia'});}return;
+    try{sendJson(res,200,await oltMonitor.searchOnus(context.data,context.user,{search:url.searchParams.get('search')||'',nasId:url.searchParams.get('nasId')||'',status:url.searchParams.get('status')||'',page:url.searchParams.get('page')||'1'}),{'Cache-Control':'private, no-store'});}catch(error){sendJson(res,error.status||400,{error:error.message||'Pencarian ONU belum tersedia'});}return;
   }
   if(pathname==='/api/monitoring/olt/resources'&&method==='GET'){
     const context=await requirePermission(req,res,'olt:read');if(!context)return;
@@ -24239,67 +24364,82 @@ async function handleApi(req, res, url) {
       const {result}=await mutate(store=>{const current=oltMonitor.deviceRows(store).find(row=>row.id===device.id),actor=(store.users||[]).find(row=>row.id===context.user.id);if(!current||!pnp.canManage(store,current,actor)||pnp.signature(current)!==pnp.signature(device))throw Error('Izin atau pengaturan OLT berubah');pnp.check(store,current,actor);if(require('./olt-zte-registration').isBusy(device.id))throw Error('Tunggu operasi ONU selesai');const value=policy.save(current,input.serialNumber,{acs:'inherit'});addActivity(store,'monitoring','ACS ONU mengikuti otomasi OLT',{action:'olt-onu-policy',oltId:device.id,userId:actor.id,serialNumber:input.serialNumber,acs:'inherit'});return{policy:value,message:'ACS mengikuti OLT untuk proses berikutnya. Gunakan Enable/Disable untuk menyelaraskan kondisi ONU sekarang.'};},{collections:['activity'],includeCore:true});sendJson(res,200,result);
     }catch(error){sendJson(res,error.status||400,{error:error.message||'Kebijakan ONU belum tersimpan'});}return;
   }
+  const oltZteRequest=pathname.match(/^\/api\/monitoring\/olt\/([^/]+)\/requests\/([0-9a-f-]{36})$/);
+  if(oltZteRequest&&method==='GET'){
+    const context=await requireAnyPermission(req,res,['olt:onu:configure','olt:pnp:manage']);if(!context)return;
+    const device=require('./olt-reboot').scopedDevices(context.data,context.user).find(row=>row.id===oltZteRequest[1]&&row.vendor==='zte');if(!device){notFound(res);return;}
+    try{const job=require('./olt-zte-requests').get(oltZteRequest[2],{actorId:context.user.id,oltId:device.id,session:auth.sessionFingerprint(auth.getSessionId(req))});sendJson(res,200,{queuedRequest:job});}catch(error){sendJson(res,error.status||400,{error:error.message});}return;
+  }
   const oltZteSettings=pathname.match(/^\/api\/monitoring\/olt\/([^/]+)\/onu-settings$/);
   if(oltZteSettings&&method==='POST'){
-    const context=await requirePermission(req,res,'olt:pnp:manage');if(!context)return;
+    const context=await requireAnyPermission(req,res,['olt:onu:configure','olt:pnp:manage']);if(!context)return;
     const pnp=require('./olt-zte-pnp'),settings=require('./olt-zte-settings'),policy=require('./olt-onu-policy'),device=require('./olt-reboot').scopedDevices(context.data,context.user).find(row=>row.id===oltZteSettings[1]&&row.vendor==='zte');if(!device){notFound(res);return;}
     try{
-      const input=await readBody(req,32768),options={explicitDevAccess:MIGRATION_MODE};
+      const input=await readBody(req,32768),options={explicitDevAccess:MIGRATION_MODE,rebaseLatest:input.queued===true};
+      if(!['read','prepare','apply'].includes(input.action))throw Error('Aksi pengaturan ONU tidak valid');
+      await sendOltZteRequest(req,res,context,device,input,'onu-settings',async(context,device)=>{
       if(['read','prepare'].includes(input.action)){
         const result=await settings[input.action](context.data,device,context.user,input,options),latest=await loadStore(),current=oltMonitor.deviceRows(latest).find(row=>row.id===device.id),actor=(latest.users||[]).find(row=>row.id===context.user.id);
-        if(!current||!pnp.canManage(latest,current,actor)||pnp.signature(current)!==pnp.signature(device)){forbidden(res);return;}sendJson(res,200,result);return;
+        if(!current||!pnp.canConfigure(latest,current,actor)||pnp.signature(current)!==pnp.signature(device))throw Object.assign(Error('Akses OLT berubah'),{status:403});return{status:200,body:result};
       }
       if(input.action!=='apply')throw Error('Aksi pengaturan ONU tidak valid');
       const result=await settings.execute(context.data,device,context.user,input,{...options,
-        beforeSend:async value=>{await mutate(store=>{const current=oltMonitor.deviceRows(store).find(row=>row.id===device.id),actor=(store.users||[]).find(row=>row.id===context.user.id);if(!current||!pnp.canManage(store,current,actor)||pnp.signature(current)!==pnp.signature(device))throw Error('Izin atau pengaturan OLT berubah. Baca ulang ONU.');policy.save(current,value.serialNumber,{services:'manual'});addActivity(store,'monitoring','Permintaan pengaturan manual ONU',{action:'olt-onu-settings-request',oltId:device.id,userId:actor.id,kind:value.kind,address:value.address,serialNumber:value.serialNumber});},{collections:['activity'],includeCore:true});},
+        beforeSend:async value=>{await mutate(store=>{const current=oltMonitor.deviceRows(store).find(row=>row.id===device.id),actor=auth.requestUser(req,store,{refresh:false});if(!current||actor?.id!==context.user.id||!pnp.canConfigure(store,current,actor)||pnp.signature(current)!==pnp.signature(device))throw Error('Izin atau pengaturan OLT berubah. Baca ulang ONU.');policy.save(current,value.serialNumber,{services:'manual'});addActivity(store,'monitoring','Permintaan pengaturan manual ONU',{action:'olt-onu-settings-request',oltId:device.id,userId:actor.id,kind:value.kind,address:value.address,serialNumber:value.serialNumber});},{collections:['activity'],includeCore:true});},
         afterSend:async(result,value)=>{await mutate(store=>addActivity(store,'monitoring',result.message,{action:'olt-onu-settings-result',oltId:device.id,userId:context.user.id,kind:value.kind,address:value.address,serialNumber:value.serialNumber,verified:result.verified,submitted:result.submitted,uncertain:result.uncertain}),{collections:['activity'],includeCore:false});}
-      });sendJson(res,result.verified?200:202,result);
+      });return{status:result.verified?200:202,body:result};});
     }catch(error){sendJson(res,error.status||400,{error:error.message||'Pengaturan ONU belum dapat diproses'});}return;
   }
   const oltZteAcs=pathname.match(/^\/api\/monitoring\/olt\/([^/]+)\/onu-acs$/);
   if(oltZteAcs&&method==='POST'){
-    const context=await requirePermission(req,res,'olt:pnp:manage');if(!context)return;
+    const context=await requireAnyPermission(req,res,['olt:onu:configure','olt:pnp:manage']);if(!context)return;
     const pnp=require('./olt-zte-pnp'),acs=require('./olt-zte-acs'),device=require('./olt-reboot').scopedDevices(context.data,context.user).find(row=>row.id===oltZteAcs[1]&&row.vendor==='zte');if(!device){notFound(res);return;}
     try{
       const input=await readBody(req,4096),options={explicitDevAccess:MIGRATION_MODE};
+      if(!['read','prepare','apply'].includes(input.action))throw Error('Aksi VLAN100 ACS tidak valid');
+      await sendOltZteRequest(req,res,context,device,input,'onu-acs',async(context,device)=>{
       if(['read','prepare'].includes(input.action)){
         const result=await acs[input.action](context.data,device,context.user,input,options),latest=await loadStore(),current=oltMonitor.deviceRows(latest).find(row=>row.id===device.id),actor=(latest.users||[]).find(row=>row.id===context.user.id);
-        if(!current||!pnp.canManage(latest,current,actor)||pnp.signature(current)!==pnp.signature(device)){forbidden(res);return;}sendJson(res,200,result);return;
+        if(!current||!pnp.canConfigure(latest,current,actor)||pnp.signature(current)!==pnp.signature(device))throw Object.assign(Error('Akses OLT berubah'),{status:403});return{status:200,body:result};
       }
       if(input.action!=='apply')throw Error('Aksi VLAN100 ACS tidak valid');
       const result=await acs.execute(context.data,device,context.user,input,{...options,
-        beforeSend:async value=>{await mutate(store=>{const current=oltMonitor.deviceRows(store).find(row=>row.id===device.id),actor=(store.users||[]).find(row=>row.id===context.user.id);if(!current||!pnp.canManage(store,current,actor)||pnp.signature(current)!==pnp.signature(device))throw Error('Izin atau pengaturan OLT berubah. Periksa ulang ONU.');if(value.operation!=='management')require('./olt-onu-policy').save(current,value.serialNumber,{acs:value.operation==='disable'?'disabled':value.policyMode==='inherit'?'inherit':'manual',acsUrl:value.acsUrl||current.onuAcs?.acsUrl});addActivity(store,'monitoring',value.operation==='management'?'Permintaan IP Host DHCP VLAN100 ONU':'Permintaan '+(value.operation==='disable'?'Disable':'Enable')+' TR069 ONU',{action:'olt-onu-acs-request',oltId:device.id,userId:actor.id,operation:value.operation,address:value.address,serialNumber:value.serialNumber});},{collections:['activity'],includeCore:true});},
+        beforeSend:async value=>{await mutate(store=>{const current=oltMonitor.deviceRows(store).find(row=>row.id===device.id),actor=auth.requestUser(req,store,{refresh:false});if(!current||actor?.id!==context.user.id||!pnp.canConfigure(store,current,actor)||pnp.signature(current)!==pnp.signature(device))throw Error('Izin atau pengaturan OLT berubah. Periksa ulang ONU.');if(value.operation!=='management')require('./olt-onu-policy').save(current,value.serialNumber,{acs:value.operation==='disable'?'disabled':value.policyMode==='inherit'?'inherit':'manual',acsUrl:value.acsUrl||current.onuAcs?.acsUrl});addActivity(store,'monitoring',value.operation==='management'?'Permintaan IP Host DHCP VLAN100 ONU':'Permintaan '+(value.operation==='disable'?'Disable':'Enable')+' TR069 ONU',{action:'olt-onu-acs-request',oltId:device.id,userId:actor.id,operation:value.operation,address:value.address,serialNumber:value.serialNumber});},{collections:['activity'],includeCore:true});},
         afterSend:async(result,value)=>{await mutate(store=>addActivity(store,'monitoring',result.message,{action:'olt-onu-acs-result',oltId:device.id,userId:context.user.id,operation:value.operation,address:value.address,serialNumber:value.serialNumber,verified:result.verified,submitted:result.submitted,uncertain:result.uncertain}),{collections:['activity'],includeCore:false});}
-      });sendJson(res,result.verified?200:202,result);
+      });return{status:result.verified?200:202,body:result};});
     }catch(error){sendJson(res,error.status||400,{error:error.message||'VLAN100 ACS belum dapat diproses'});}return;
   }
   const oltZteBridge=pathname.match(/^\/api\/monitoring\/olt\/([^/]+)\/bridge$/);
   if(oltZteBridge&&method==='POST'){
-    const context=await requirePermission(req,res,'olt:pnp:manage');if(!context)return;
+    const context=await requireAnyPermission(req,res,['olt:onu:configure','olt:pnp:manage']);if(!context)return;
     const pnp=require('./olt-zte-pnp'),bridge=require('./olt-zte-bridge'),device=require('./olt-reboot').scopedDevices(context.data,context.user).find(row=>row.id===oltZteBridge[1]&&row.vendor==='zte');if(!device){notFound(res);return;}
-    try{const input=await readBody(req,4096),options={explicitDevAccess:MIGRATION_MODE};
+    try{const input=await readBody(req,4096),options={explicitDevAccess:MIGRATION_MODE,rebaseLatest:input.queued===true};
+      if(!['read','prepare','apply'].includes(input.action))throw Error('Aksi binding LAN tidak valid');
+      await sendOltZteRequest(req,res,context,device,input,'bridge',async(context,device)=>{
       if(input.action==='read'||input.action==='prepare'){
         const result=await bridge[input.action](context.data,device,context.user,input,options),latest=await loadStore(),current=oltMonitor.deviceRows(latest).find(row=>row.id===device.id),actor=(latest.users||[]).find(row=>row.id===context.user.id);
-        if(!current||!pnp.canManage(latest,current,actor)||pnp.signature(current)!==pnp.signature(device)){forbidden(res);return;}sendJson(res,200,result);return;
+        if(!current||!pnp.canConfigure(latest,current,actor)||pnp.signature(current)!==pnp.signature(device))throw Object.assign(Error('Akses OLT berubah'),{status:403});return{status:200,body:result};
       }
       if(input.action!=='apply')throw Error('Aksi binding LAN tidak valid');
       const result=await bridge.execute(context.data,device,context.user,input,{...options,
-        beforeSend:async value=>{await mutate(store=>{const latest=oltMonitor.deviceRows(store).find(row=>row.id===device.id),actor=(store.users||[]).find(row=>row.id===context.user.id);if(!latest||!pnp.canManage(store,latest,actor)||pnp.signature(latest)!==pnp.signature(device))throw Error('Izin atau koneksi OLT berubah. Baca ulang ONU.');if(value.target?.serialNumber)require('./olt-onu-policy').save(latest,value.target.serialNumber,{services:'manual'});addActivity(store,'monitoring','Permintaan perubahan binding LAN/SSID ONU',{action:'olt-bridge-request',oltId:device.id,userId:actor.id,target:value.target,kind:value.kind,port:value.port,mode:value.mode,vlans:value.vlans,previous:value.previous});},{collections:['activity'],includeCore:true});},
+        beforeSend:async value=>{await mutate(store=>{const latest=oltMonitor.deviceRows(store).find(row=>row.id===device.id),actor=auth.requestUser(req,store,{refresh:false});if(!latest||actor?.id!==context.user.id||!pnp.canConfigure(store,latest,actor)||pnp.signature(latest)!==pnp.signature(device))throw Error('Izin atau koneksi OLT berubah. Baca ulang ONU.');if(value.target?.serialNumber)require('./olt-onu-policy').save(latest,value.target.serialNumber,{services:'manual'});addActivity(store,'monitoring','Permintaan perubahan binding LAN/SSID ONU',{action:'olt-bridge-request',oltId:device.id,userId:actor.id,target:value.target,kind:value.kind,port:value.port,mode:value.mode,vlans:value.vlans,previous:value.previous});},{collections:['activity'],includeCore:true});},
         afterSend:async(result,value)=>{await mutate(store=>addActivity(store,'monitoring',result.message,{action:'olt-bridge-result',oltId:device.id,userId:context.user.id,target:value.target,kind:value.kind,port:value.port,mode:value.mode,vlans:value.vlans,submitted:result.submitted,verified:result.verified,uncertain:result.uncertain}),{collections:['activity'],includeCore:false});}
-      });sendJson(res,result.verified?200:202,result);
+      });return{status:result.verified?200:202,body:result};});
     }catch(error){sendJson(res,error.status||400,{error:error.message||'Binding LAN belum tersedia'});}return;
   }
   const oltZteBandwidth=pathname.match(/^\/api\/monitoring\/olt\/([^/]+)\/bandwidth$/);
   if(oltZteBandwidth&&method==='POST'){
-    const context=await requirePermission(req,res,'olt:pnp:manage');if(!context)return;
+    const context=await requireAnyPermission(req,res,['olt:onu:configure','olt:pnp:manage']);if(!context)return;
     const pnp=require('./olt-zte-pnp'),bandwidth=require('./olt-zte-bandwidth'),device=require('./olt-reboot').scopedDevices(context.data,context.user).find(row=>row.id===oltZteBandwidth[1]&&row.vendor==='zte');if(!device){notFound(res);return;}
-    try{const input=await readBody(req,4096),options={explicitDevAccess:MIGRATION_MODE};
-      if(input.action==='prepare'){const result=await bandwidth.prepare(context.data,device,context.user,input,options),latest=await loadStore(),current=oltMonitor.deviceRows(latest).find(row=>row.id===device.id),actor=(latest.users||[]).find(row=>row.id===context.user.id);if(!current||!pnp.canManage(latest,current,actor)||pnp.signature(current)!==pnp.signature(device)){forbidden(res);return;}bandwidth.assertProfile(current,result.value);sendJson(res,200,result);return;}
+    try{const input=await readBody(req,4096),options={explicitDevAccess:MIGRATION_MODE,rebaseLatest:input.queued===true};
+      if(!['prepare','apply'].includes(input.action))throw Error('Aksi bandwidth tidak valid');
+      if(input.action==='prepare'&&input.kind!=='onu'&&!pnp.canManage(context.data,device,context.user))throw Object.assign(Error('Perubahan profil OLT memerlukan izin pengelolaan registrasi'),{status:403});
+      await sendOltZteRequest(req,res,context,device,input,'bandwidth',async(context,device)=>{
+      if(input.action==='prepare'){const result=await bandwidth.prepare(context.data,device,context.user,input,options),latest=await loadStore(),current=oltMonitor.deviceRows(latest).find(row=>row.id===device.id),actor=(latest.users||[]).find(row=>row.id===context.user.id);if(!current||!(result.value.kind==='onu'?pnp.canConfigure:pnp.canManage)(latest,current,actor)||pnp.signature(current)!==pnp.signature(device))throw Object.assign(Error('Akses OLT berubah'),{status:403});bandwidth.assertProfile(current,result.value);return{status:200,body:result};}
       if(input.action!=='apply')throw Error('Aksi bandwidth tidak valid');
       const result=await bandwidth.execute(context.data,device,context.user,input,{...options,
-        beforeSend:async value=>{await mutate(store=>{const latest=oltMonitor.deviceRows(store).find(row=>row.id===device.id),actor=(store.users||[]).find(row=>row.id===context.user.id);if(!latest||!pnp.canManage(store,latest,actor)||pnp.signature(latest)!==pnp.signature(device))throw Error('Izin atau koneksi OLT berubah. Baca ulang profil.');bandwidth.assertProfile(latest,value);if(value.target?.serialNumber)require('./olt-onu-policy').save(latest,value.target.serialNumber,{services:'manual'});addActivity(store,'monitoring','Permintaan perubahan profil bandwidth OLT',{action:'olt-bandwidth-request',oltId:device.id,userId:actor.id,kind:value.kind,target:value.target,profiles:value.profiles.map(row=>({kind:row.kind,name:row.name})),allocation:value.allocation,kbps:value.policies.map(row=>row.kbps)});},{collections:['activity'],includeCore:true});},
+        beforeSend:async value=>{await mutate(store=>{const latest=oltMonitor.deviceRows(store).find(row=>row.id===device.id),actor=auth.requestUser(req,store,{refresh:false});if(!latest||actor?.id!==context.user.id||!(value.kind==='onu'?pnp.canConfigure:pnp.canManage)(store,latest,actor)||pnp.signature(latest)!==pnp.signature(device))throw Error('Izin atau koneksi OLT berubah. Baca ulang profil.');bandwidth.assertProfile(latest,value);if(value.target?.serialNumber)require('./olt-onu-policy').save(latest,value.target.serialNumber,{services:'manual'});addActivity(store,'monitoring','Permintaan perubahan profil bandwidth OLT',{action:'olt-bandwidth-request',oltId:device.id,userId:actor.id,kind:value.kind,target:value.target,profiles:value.profiles.map(row=>({kind:row.kind,name:row.name})),allocation:value.allocation,kbps:value.policies.map(row=>row.kbps)});},{collections:['activity'],includeCore:true});},
         afterSend:async(value,selection)=>{await mutate(store=>addActivity(store,'monitoring',value.message,{action:'olt-bandwidth-result',oltId:device.id,userId:context.user.id,kind:selection.kind,target:selection.target,submitted:value.submitted,verified:value.verified,uncertain:value.uncertain}),{collections:['activity'],includeCore:false});}
-      });sendJson(res,result.verified?200:202,result);
+      });return{status:result.verified?200:202,body:result};});
     }catch(error){sendJson(res,error.status||400,{error:error.message||'Profil bandwidth belum tersedia'});}return;
   }
   const oltZtePnp=pathname.match(/^\/api\/monitoring\/olt\/([^/]+)\/onu-pnp$/);
@@ -24326,7 +24466,7 @@ async function handleApi(req, res, url) {
   }
   const oltZteProfiles=pathname.match(/^\/api\/monitoring\/olt\/([^/]+)\/service-profiles$/);
   if(oltZteProfiles&&['GET','POST'].includes(method)){
-    const context=await requireAnyPermission(req,res,['olt:manage','olt:pnp:manage']);if(!context)return;
+    const context=await requireAnyPermission(req,res,['olt:manage','olt:pnp:manage','olt:onu:configure']);if(!context)return;
     const device=oltMonitor.visibleDevices(context.data,context.user).find(row=>row.id===oltZteProfiles[1]&&row.vendor==='zte');if(!device){notFound(res);return;}
     if(method==='POST'&&require('./olt-terminal').isOpen(device.id)){sendJson(res,409,{error:'Terminal OLT masih terbuka. Tutup terminal sebelum membaca profil.'});return;}
     const profiles=require('./olt-zte-profiles');
@@ -24334,7 +24474,7 @@ async function handleApi(req, res, url) {
       if(method==='GET'){sendJson(res,200,{device:{id:device.id,name:device.name},...profiles.saved(device),testing:MIGRATION_MODE,writeAvailable:false});return;}
       const payload=await readBody(req,8192),options={allowZteDevRead:MIGRATION_MODE,serialNumber:payload.serialNumber,...(payload.type!==undefined?{type:payload.type}:{})};
       if(payload.action==='read'){sendJson(res,200,{...await profiles.readCatalogue(context.data,device,{...options,force:true}),testing:MIGRATION_MODE,writeAvailable:false});return;}
-      if(payload.action==='inspect'){const onu=profiles.verifySerial(await profiles.readOnu(context.data,device,payload.address,{...options,force:payload.force===true}),payload.serialNumber),latest=await loadStore(),current=oltMonitor.deviceRows(latest).find(row=>row.id===device.id),actor=(latest.users||[]).find(row=>row.id===context.user.id),user=auth.publicUser(actor);if(!current||!user||actor.active===false||!oltMonitor.visibleDevices(latest,user).some(row=>row.id===device.id)||!auth.hasPermission(user,'olt:manage')&&!auth.hasPermission(user,'olt:pnp:manage')||profiles.key(current)!==profiles.key(device)){forbidden(res);return;}sendJson(res,200,{onu,testing:MIGRATION_MODE,writeAvailable:false});return;}
+      if(payload.action==='inspect'){const onu=profiles.verifySerial(await profiles.readOnu(context.data,device,payload.address,{...options,force:payload.force===true}),payload.serialNumber),latest=await loadStore(),current=oltMonitor.deviceRows(latest).find(row=>row.id===device.id),actor=(latest.users||[]).find(row=>row.id===context.user.id),user=auth.publicUser(actor);if(!current||!user||actor.active===false||!oltMonitor.visibleDevices(latest,user).some(row=>row.id===device.id)||!auth.hasPermission(user,'olt:manage')&&!auth.hasPermission(user,'olt:pnp:manage')&&!auth.hasPermission(user,'olt:onu:configure')||profiles.key(current)!==profiles.key(device)){forbidden(res);return;}sendJson(res,200,{onu,testing:MIGRATION_MODE,writeAvailable:false});return;}
       if(payload.action!=='preview')throw new Error('Aksi profil belum diizinkan. Gunakan baca atau pratinjau.');
       const saved=profiles.saved(device);if(!saved||saved.stale)throw new Error('Baca ulang profil OLT sebelum membuat pratinjau');
       const onu=payload.address?profiles.verifySerial(await profiles.readOnu(context.data,device,payload.address,options),payload.serialNumber):null;
@@ -24357,7 +24497,7 @@ async function handleApi(req, res, url) {
     try{
       if(String(device.communityEnc||'').startsWith('v1:')&&Buffer.from(String(context.data.settings?.security?.secretKey||''),'base64').length!==32)throw new Error('Kunci keamanan tidak tersedia');
       const acsSuggestion=device.vendor==='zte'?Object.values(require('./olt-zte-pnp').presets(device)).find(row=>row.tr069?.acsUrl)?.tr069.acsUrl||'':'';
-      sendJson(res,200,{id:device.id,community:secureSecrets.decryptSecret(context.data,device.communityEnc),...(device.vendor==='zte'?{onuAcs:require('./olt-acs-policy').settings(device),managementCleanup:require('./olt-zte-management-cleanup').summary(device),huaweiManagement:require('./olt-zte-huawei-iphost').summary(device),urlSync:require('./olt-zte-url-sync').summary(device),acsSuggestion}:{})},{'Cache-Control':'private, no-store','Pragma':'no-cache'});
+      sendJson(res,200,{id:device.id,community:secureSecrets.decryptSecret(context.data,device.communityEnc),...(device.vendor==='zte'?{onuAcs:require('./olt-acs-policy').settings(device),newManagement:require('./olt-zte-new-management').summary(device),managementCleanup:require('./olt-zte-management-cleanup').summary(device),huaweiManagement:require('./olt-zte-huawei-iphost').summary(device),urlSync:require('./olt-zte-url-sync').summary(device),acsSuggestion}:{})},{'Cache-Control':'private, no-store','Pragma':'no-cache'});
     }
     catch{sendJson(res,500,{error:'Community SNMP belum dapat dibaca. Periksa konfigurasi keamanan aplikasi.'});}
     return;
@@ -24398,14 +24538,14 @@ async function handleApi(req, res, url) {
   }
   const oltOnuDescription=pathname.match(/^\/api\/monitoring\/olt\/([^/]+)\/onus\/([A-Za-z0-9]+)\/description$/);
   if(oltOnuDescription&&['GET','PUT'].includes(method)){
-    const context=await requirePermission(req,res,'olt:onu:reboot');if(!context)return;
+    const context=await requirePermission(req,res,'olt:onu:configure');if(!context)return;
     const device=oltMonitor.visibleDevices(context.data,context.user).find(row=>row.id===oltOnuDescription[1]);if(!device){notFound(res);return;}
     if(method==='GET'){
       try{sendJson(res,200,await oltMonitor.readOnuDescription(context.data,device,oltOnuDescription[2],{onuIndex:url.searchParams.get('onuIndex')||''}));}catch(error){badRequest(res,error.message);}return;
     }
     if(MIGRATION_MODE){badRequest(res,'Mode dev terisolasi: perubahan ONU asli dinonaktifkan');return;}
-    const payload=await readBody(req);try{const result=await oltMonitor.renameOnu(context.data,device,oltOnuDescription[2],payload);
-      await mutate(store=>addActivity(store,'monitoring',`Description ONU ${result.serialNumber} di ${device.name} diperbarui oleh ${context.user.name||context.user.username}`,{action:'olt-onu-description',oltId:device.id,serialNumber:result.serialNumber,previousDescription:payload.previousDescription,description:result.description,userId:context.user.id}),{collections:['activity'],includeCore:false});
+    const payload=await readBody(req,4096);try{const validateBeforeMutation=async()=>{const latest=await loadStore(),user=auth.requestUser(req,latest,{refresh:false}),current=user&&oltMonitor.visibleDevices(latest,user).find(row=>row.id===device.id);if(!user||!auth.hasPermission(user,'olt:onu:configure')||!current||require('./olt-zte-pnp').signature(current)!==require('./olt-zte-pnp').signature(device))throw Object.assign(Error('Izin atau koneksi OLT berubah. Buka ulang sebelum menyimpan.'),{status:403});};await validateBeforeMutation();const result=await oltMonitor.renameOnu(context.data,device,oltOnuDescription[2],payload,undefined,{validateBeforeMutation});
+      await mutate(store=>addActivity(store,'monitoring',`Nama ONU ${result.serialNumber} di ${device.name} diperbarui oleh ${context.user.name||context.user.username}`,{action:'olt-onu-description',oltId:device.id,serialNumber:result.serialNumber,previousDescription:payload.previousDescription,description:result.description,...(result.name!==undefined?{previousName:payload.previousName,name:result.name}:{}),userId:context.user.id}),{collections:['activity'],includeCore:false});
       sendJson(res,200,{ok:true,...result});
     }catch(error){badRequest(res,error.message);}return;
   }
@@ -24622,7 +24762,10 @@ async function handleApi(req, res, url) {
       try {
         const cleanup=require('./olt-zte-management-cleanup');
         let cleanupSnapshot=null;
-        if((payload.onuAcs?.enabled===true||payload.onuAcs?.huaweiManagementEnabled===true)&&device?.vendor==='zte')cleanupSnapshot=await oltMonitor.snapshotFor(device);
+        const newOnlyManagement=payload.onuAcs?.newOnuManagementVendors!==undefined||device&&require('./olt-acs-policy').newOnly(device);
+        if(newOnlyManagement&&payload.onuAcs?.newOnuManagementVendors!==undefined&&device?.vendor==='zte'&&require('./olt-zte-new-management').needsBaseline(device,payload.onuAcs.newOnuManagementVendors)){
+          const native=await require('./olt-zte-inventory').read(context.data,device);cleanupSnapshot={nativeComplete:true,onus:native.rows,checkedAt:new Date().toISOString()};
+        }else if(!newOnlyManagement&&(payload.onuAcs?.enabled===true||payload.onuAcs?.huaweiManagementEnabled===true)&&device?.vendor==='zte')cleanupSnapshot=await oltMonitor.snapshotFor(device);
         if(payload.cleanupManagement===true){
           if(MIGRATION_MODE||method!=='PUT'||action||device?.vendor!=='zte'||payload.onuAcs?.managementEnabled!==false||payload.confirmId!==device.id||payload.confirmImpact!==true)throw Error('Konfirmasi pencabutan IP Host tidak sesuai');
           cleanupSnapshot=await oltMonitor.snapshotFor(device);
@@ -24647,10 +24790,18 @@ async function handleApi(req, res, url) {
             : oltMonitor.validateDevice(store,payload,index >= 0 ? store.oltDevices[index] : {});
           if(payload.onuAcs!==undefined){
             const wasManagement=device&&require('./olt-zte-tr069').managementEnabled(require('./olt-acs-policy').settings(device)),nowManagement=require('./olt-zte-tr069').managementEnabled(require('./olt-acs-policy').settings(row));
-            if(wasManagement&&!nowManagement&&payload.cleanupManagement!==true)throw Error('Konfirmasikan pencabutan IP Host melalui Otomasi Manajemen');
-            if(nowManagement)cleanup.cancel(row);else if(payload.cleanupManagement===true){cleanup.enqueue(row,cleanupSnapshot,context.user);addActivity(store,'monitoring','Pencabutan IP Host VLAN100 billing dijadwalkan; URL TR069 dan layanan internet tetap',{action:'olt-iphost-cleanup-queued',oltId:row.id,userId:context.user.id,targets:row.onuManagementCleanup.items.length});}
-            const huawei=require('./olt-zte-huawei-iphost');if(huawei.enabled(row)&&!MIGRATION_MODE){const summary=huawei.enqueue(row,cleanupSnapshot,context.user);addActivity(store,'monitoring','IP Host DHCP khusus Huawei existing dan registrasi baru dijadwalkan',{action:'olt-huawei-iphost-queued',oltId:row.id,userId:context.user.id,total:summary.total});}else huawei.cancel(row);
-            const urls=require('./olt-zte-url-sync');if(row.onuAcs.enabled&&!MIGRATION_MODE){const summary=urls.enqueue(store,row,cleanupSnapshot,context.user,device?require('./olt-acs-policy').settings(device):null);addActivity(store,'monitoring','URL ACS dijadwalkan ke ONU existing termasuk sebelum ceklist aktif',{action:'olt-url-sync-queued',oltId:row.id,userId:context.user.id,total:summary.total});}else urls.cancel(row);
+            if(require('./olt-acs-policy').newOnly(row)){
+              if(payload.cleanupManagement===true)throw Error('Pencabutan massal tidak tersedia selama migrasi');
+              const freshManagement=require('./olt-zte-new-management');
+              if(freshManagement.enabled(row)&&!MIGRATION_MODE)freshManagement.configure(row,cleanupSnapshot,context.user);else freshManagement.cancel(row);
+              cleanup.cancel(row);require('./olt-zte-huawei-iphost').cancel(row);require('./olt-zte-url-sync').cancel(row);
+              addActivity(store,'monitoring','Kebijakan VLAN100 dan ACS registrasi baru disimpan; ONU existing tidak diubah',{action:'olt-new-onu-management-policy',oltId:row.id,userId:context.user.id,enabled:freshManagement.enabled(row),excluded:freshManagement.summary(row)?.excluded||0});
+            }else{
+              if(wasManagement&&!nowManagement&&payload.cleanupManagement!==true)throw Error('Konfirmasikan pencabutan IP Host melalui Otomasi Manajemen');
+              if(nowManagement)cleanup.cancel(row);else if(payload.cleanupManagement===true){cleanup.enqueue(row,cleanupSnapshot,context.user);addActivity(store,'monitoring','Pencabutan IP Host VLAN100 billing dijadwalkan; URL TR069 dan layanan internet tetap',{action:'olt-iphost-cleanup-queued',oltId:row.id,userId:context.user.id,targets:row.onuManagementCleanup.items.length});}
+              const huawei=require('./olt-zte-huawei-iphost');if(huawei.enabled(row)&&!MIGRATION_MODE){const summary=huawei.enqueue(row,cleanupSnapshot,context.user);addActivity(store,'monitoring','IP Host DHCP khusus Huawei existing dan registrasi baru dijadwalkan',{action:'olt-huawei-iphost-queued',oltId:row.id,userId:context.user.id,total:summary.total});}else huawei.cancel(row);
+              const urls=require('./olt-zte-url-sync');if(row.onuAcs.enabled&&!MIGRATION_MODE){const summary=urls.enqueue(store,row,cleanupSnapshot,context.user,device?require('./olt-acs-policy').settings(device):null);addActivity(store,'monitoring','URL ACS dijadwalkan ke ONU existing termasuk sebelum ceklist aktif',{action:'olt-url-sync-queued',oltId:row.id,userId:context.user.id,total:summary.total});}else urls.cancel(row);
+            }
           }
           if (index >= 0) store.oltDevices[index] = row; else store.oltDevices.push(row);
           addActivity(store,'monitoring',`Integrasi OLT ${row.name} ${index >= 0 ? 'diperbarui' : 'ditambahkan'} oleh ${context.user.name || context.user.username}`,{ action: 'olt-integration',oltId: row.id });

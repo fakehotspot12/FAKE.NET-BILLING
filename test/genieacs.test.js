@@ -9,6 +9,68 @@ const genieAcs = require('../src/genieacs');
 const genieAcsWan = require('../src/genieacs-wan');
 const genieAcsWifi = require('../src/genieacs-wifi');
 
+test('projected ACS data cannot pollute prototypes and retains ordinary WAN/WiFi parameters', () => {
+  const attack = JSON.parse('{"_id":"security-unit","__proto__":{"acsAuditPolluted":true},"InternetGatewayDevice":{"constructor":{"prototype":{"acsAuditPolluted":true}},"WANDevice":{"1":{"Name":{"_value":"WAN"}}}}}');
+  try {
+    const rows = genieAcs._internal.mergeProjectedRows([[attack], [{ _id: 'security-unit', Device: { WiFi: { SSID: { 1: { SSID: { _value: 'Private WiFi' } } } } } }]]);
+    assert.equal(({}).acsAuditPolluted, undefined);
+    assert.equal(Object.hasOwn(rows[0], '__proto__'), false);
+    assert.equal(Object.hasOwn(rows[0].InternetGatewayDevice, 'constructor'), false);
+    assert.equal(rows[0].InternetGatewayDevice.WANDevice[1].Name._value, 'WAN');
+    assert.equal(rows[0].Device.WiFi.SSID[1].SSID._value, 'Private WiFi');
+    let nested = { _value: 'leaf' };for(let i=0;i<70;i++)nested={Parameter:nested};
+    assert.throws(() => genieAcs._internal.mergeProjectedRows([[{ _id: 'deep', Device: nested }]]), /terlalu dalam/);
+  } finally { delete Object.prototype.acsAuditPolluted; }
+});
+
+test('ACS response limits are streamed and applied by default before a large allocation', async () => {
+  const saved = global.fetch, cfg = { enabled: true, baseUrl: 'http://192.0.2.245:7557' };
+  let cancelled = false, status;
+  try {
+    global.fetch = async () => new Response(new ReadableStream({ start(controller) { controller.enqueue(Buffer.from('123456'));controller.enqueue(Buffer.from('123456')); }, cancel() { cancelled = true; } }));
+    await assert.rejects(genieAcs._internal.requestJson(cfg, '/devices/', { maxResponseBytes: 8, onResponseStatus: value => { status = value; } }), /melebihi batas/);
+    assert(cancelled);assert.equal(status, 200);
+    global.fetch = async () => new Response('{}', { headers: { 'content-length': String(65 * 1024 * 1024) } });
+    await assert.rejects(genieAcs._internal.requestJson(cfg, '/devices/'), /melebihi batas/);
+  } finally { global.fetch = saved; }
+});
+
+test('request authorization is rechecked before every ACS write and remains isolated across async callers', async () => {
+  const saved = global.fetch, cfg = { enabled: true, baseUrl: 'http://192.0.2.244:7557' };let calls = 0;
+  try {
+    global.fetch = async () => { calls++;return new Response('{}'); };
+    await assert.rejects(genieAcs.withRequestAuthorization(async () => { throw Object.assign(Error('Revoked'), { status: 403 }); }, () => genieAcs._internal.requestJson(cfg, '/devices/id/tasks', { method: 'POST', body: {} })), { status: 403 });
+    assert.equal(calls, 0);
+    const owners = [];
+    await Promise.all(['one','two'].map(owner => genieAcs.withRequestAuthorization(async () => { owners.push(owner); }, async () => { await new Promise(resolve => setTimeout(resolve, 2));return genieAcs._internal.requestJson(cfg, '/devices/id/tasks', { method: 'POST', body: {} }); })));
+    assert.deepEqual(owners.sort(), ['one','two']);assert.equal(calls, 2);
+    await genieAcs.withRequestAuthorization(async () => { throw Error('Reads must not be blocked'); }, () => genieAcs._internal.requestJson(cfg, '/devices/'));
+    assert.equal(calls, 3);
+  } finally { global.fetch = saved; }
+});
+
+test('client-count cache isolates ACS tokens and authorizes cached identities before returning them', async () => {
+  const saved = global.fetch, cfg = { enabled: true, baseUrl: 'http://192.0.2.243:7557', token: 'first-token' };let calls = 0;
+  const raw = ['allowed','foreign'].map(_id => ({ _id, _deviceId: { _SerialNumber: _id }, _lastInform: '2000-01-01T00:00:00Z' }));
+  try {
+    global.fetch = async () => { calls++;return new Response(JSON.stringify(raw)); };
+    const all = await genieAcs.getClientCounts(cfg, ['allowed','foreign']);assert.equal(all.length, 2);
+    const before = calls, scoped = await genieAcs.getClientCounts(cfg, ['allowed','foreign'], { authorizeDevice: device => device.id === 'allowed' });
+    assert.deepEqual(scoped.map(row => row.id), ['allowed']);assert.equal(calls, before);
+    const second = await genieAcs.getClientCounts({ ...cfg, token: 'second-token' }, ['allowed','foreign']);
+    assert.equal(second.length, 2);assert(calls > before);
+  } finally { global.fetch = saved; }
+});
+
+test('unknown RX values never become good optics or a zero-dBm contribution', async () => {
+  const saved = global.fetch;
+  try {
+    global.fetch = async () => new Response(JSON.stringify([{ _id: 'no-optics', _lastInform: new Date().toISOString() }]));
+    const value = await genieAcs.listDevices({ enabled: true, baseUrl: 'http://192.0.2.242:7557' }, { limit: 10 });
+    assert.equal(value.summary.redamanCount, 0);assert.equal(value.summary.redamanAverage, null);assert.equal(value.summary.redamanGoodCount, 0);
+  } finally { global.fetch = saved; }
+});
+
 test('builds a compact GenieACS paging projection and suffix exclusion query', () => {
   const settings = genieAcs.normalizeSettings({
     usernameParameters: ['VirtualParameters.pppoeUsername'],
@@ -1891,6 +1953,21 @@ test('only native VLAN 100 is protected, regardless of WAN name and combined ser
     assert.equal(summary.rows.find(row => row.vlan === 100).protected, true);
   }
 });
+test('manual WAN deletion stays available while Connecting and connection-status changes do not retarget it', () => {
+  const raw = deletionFixture('connecting-manual-delete'), target = raw.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[1].WANPPPConnection[3];
+  for (const vlan of [0,101,102]) {
+    target.X_CMCC_VLANIDMark._value = vlan;
+    target.ConnectionStatus = {_value: 'Connecting'};
+    const row = genieAcsWan.summarizeWanConnections(raw).rows.find(row => row.id === deletionPath);
+    assert.equal(row.deletable, true);
+    const payload = {targetWan: deletionPath, expectedRevision: row.deleteRevision, confirm: true};
+    assert.equal(genieAcsWan.prepareWanDeletion(raw, payload).targetWan, deletionPath);
+    target.ConnectionStatus._value = 'Connected';
+    assert.equal(genieAcsWan.prepareWanDeletion(raw, payload).targetWan, deletionPath);
+  }
+  target.X_CMCC_VLANIDMark._value = 100;
+  assert.throws(() => genieAcsWan.prepareWanDeletion(raw, deletionPayload(raw)), /dilindungi/);
+});
 test('native VLAN 100 cannot be bypassed by a service label, missing VLAN value, or display fallback', () => {
   const raw = deletionFixture('protected-native'), target = raw.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[1].WANPPPConnection[3];
   target.X_CMCC_VLANIDMark._value = 100; target.X_CMCC_ServiceList._value = 'INTERNET';
@@ -1916,6 +1993,40 @@ test('deleting an inherited-VLAN WAN rechecks the native parent VLAN instead of 
   assert.throws(() => genieAcsWan.prepareWanDeletion(raw, deletionPayload(raw)), /dilindungi/);
 });
 const deletionSettings = {enabled:true, baseUrl:'http://delete-acs.example.test', connectionRequest:false};
+test('ZTE native provisioning never enables tagging before the VLAN ID and uses the modem integer flag', async t => {
+  const base = 'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1';
+  const leaf = (value, type = 'xsd:string') => ({_object:false,_value:value,_type:type,_writable:true});
+  const raw = {_id:'zte-integer-tagging',_deviceId:{_Manufacturer:'ZTE',_ProductClass:'F609',_SerialNumber:'ZTEG11223344'},InternetGatewayDevice:{WANDevice:{1:{WANConnectionDevice:{1:{
+    WANPPPConnection:{1:{_object:true,_writable:true,Name:leaf('Internet'),Username:leaf('member'),ConnectionType:leaf('IP_Routed'),ConnectionStatus:leaf('Connected'),
+      'X_ZTE-COM_VLANID':leaf(0,'xsd:unsignedInt'),'X_ZTE-COM_VLANEnable':leaf(0,'xsd:unsignedInt'),'X_ZTE-COM_ServiceList':leaf('INTERNET')}},
+    WANIPConnection:{1:{Name:leaf('Management'),'X_ZTE-COM_VLANID':leaf(100,'xsd:unsignedInt'),'X_ZTE-COM_ServiceList':leaf('TR069')}}
+  }}}}}};
+  const management = structuredClone(raw.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[1].WANIPConnection);
+  const calls = []; let fault = null;
+  t.mock.method(globalThis,'fetch',async(url,options={})=>{
+    const target=new URL(url);
+    if(target.pathname==='/devices/')return Response.json([structuredClone(raw)]);
+    if(target.pathname==='/tasks/')return Response.json([]);
+    if(target.pathname==='/faults/')return Response.json(fault?[fault]:[]);
+    if(target.pathname.endsWith('/tasks')&&options.method==='POST'){
+      const body=JSON.parse(options.body);calls.push(body);
+      if(body.name==='setParameterValues'){
+        const flag=body.parameterValues.find(([name])=>name===base+'.X_ZTE-COM_VLANEnable');
+        const vlan=body.parameterValues.find(([name])=>name===base+'.X_ZTE-COM_VLANID');
+        if(flag&&(!vlan||flag[1]!==1||flag[2]!=='xsd:unsignedInt'))fault={code:'cwmp.9003',message:'Invalid arguments'};
+        if(!fault)for(const[name,value,type]of body.parameterValues){const parts=name.split('.'),key=parts.pop(),node=parts.reduce((n,p)=>n[p]||=( {}),raw);node[key]=leaf(value,type);}
+      }
+      return Response.json({_id:String(calls.length).padStart(24,'0')});
+    }
+    throw Error('Unexpected '+target.pathname);
+  });
+  const result=await genieAcs.configureWan({enabled:true,baseUrl:'http://zte-types.example.test'},raw._id,{targetWan:base,mode:'pppoe',vlan:101,username:'member',bindings:[]});
+  assert.equal(result.verification.verified,true);
+  const writes=calls.filter(row=>row.name==='setParameterValues');
+  assert(writes[0].parameterValues.every(([name])=>name.endsWith('.ConnectionType')));
+  assert(writes.some(row=>row.parameterValues.some(([name,value])=>name===base+'.X_ZTE-COM_VLANID'&&value===101)&&row.parameterValues.some(([name,value,type])=>name===base+'.X_ZTE-COM_VLANEnable'&&value===1&&type==='xsd:unsignedInt')));
+  assert.deepEqual(raw.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[1].WANIPConnection,management);
+});
 test('WAN deletion rejects a different ONU serial before any CPE task', async t => {
   const raw = deletionFixture('delete-sn-guard'), mock = mockWanDelete(t, raw);
   await assert.rejects(genieAcs.deleteWan(deletionSettings, raw._id, { ...deletionPayload(raw), expectedSerialNumber: 'HWTC11223344' }), /SN modem berbeda/);

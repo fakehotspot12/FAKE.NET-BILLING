@@ -14,6 +14,28 @@ test('interactive CLI has bounded priority but never overlaps or preempts the cu
  await sleep(10);assert.deepEqual(seen,[]);transport.releaseOlt(f.device.id);await Promise.all([background,interactive]);assert.deepEqual(seen,['terminal','background']);assert(!transport.isBusy(f.device.id));
  const controller=new AbortController();controller.abort();await assert.rejects(transport.waitForOlt(f.device.id,{signal:controller.signal}),/dibatalkan/);assert(!transport.isBusy(f.device.id));
 });
+test('registration has FIFO priority over inventory, below interactive CLI, without preempting or enlarging the queue',async()=>{
+ const f=fixture(),[,context,transport]=await vendors.loadLibrary(),seen=[];let active=0,peak=0;
+ const run=(label,options={})=>context.withContext(f.data,f.device,()=>transport.executeOltCommands({olt:vendors.legacyDevice(f.device),commands:['show version-running']}),{cliQueue:true,...options,transports:{commands:async()=>{active++;peak=Math.max(peak,active);seen.push(label);await sleep(3);active--;return{success:true,outputs:[]};}}});
+ assert(transport.claimOlt(f.device.id));
+ const requests=[run('inventory'),run('registration-1',{cliRegistrationPriority:true}),run('registration-2',{cliRegistrationPriority:true}),run('terminal',{cliInteractive:true})];
+ await sleep(10);assert.deepEqual(seen,[]);assert.equal(transport.parallelStatus(f.device.id).queued,4);
+ await assert.rejects(run('overflow',{cliRegistrationPriority:true}),/penuh/);
+ transport.releaseOlt(f.device.id);await Promise.all(requests);
+ assert.deepEqual(seen,['terminal','registration-1','registration-2','inventory']);assert.equal(peak,1);assert(!transport.isBusy(f.device.id));
+});
+test('registration priority does not grant write access, extend the operation budget, or apply to other vendors',async()=>{
+ const f=fixture(),[,context,transport]=await vendors.loadLibrary();let calls=0;
+ for(const vendor of['zte','hsgq','cdata'])await context.withContext(f.data,{...f.device,vendor},()=>{
+  assert.equal(context.current().cliRegistrationPriority,vendor==='zte');assert.equal(context.current().cliPriority,false);assert(context.remaining()<=18000);
+ },{cliRegistrationPriority:true,timeoutMs:32000});
+ await assert.rejects(context.withContext(f.data,f.device,()=>transport.executeOltCommands({olt:vendors.legacyDevice(f.device),commands:['no onu 1']}),{cliQueue:true,cliRegistrationPriority:true,transports:{commands:async()=>{calls++;return{success:true};}}}),/locked/);assert.equal(calls,0);
+});
+test('expired priority registration never opens a delayed session or releases the operation ahead of it',async()=>{
+ const f=fixture(),[,context,transport]=await vendors.loadLibrary();let calls=0;assert(transport.claimOlt(f.device.id));
+ await assert.rejects(context.withContext(f.data,f.device,()=>transport.executeOltCommands({olt:vendors.legacyDevice(f.device),commands:['show version-running']}),{cliQueue:true,cliRegistrationPriority:true,timeoutMs:25,transports:{commands:async()=>{calls++;return{success:true};}}}),/antrean/);
+ assert(transport.isBusy(f.device.id));assert.equal(transport.parallelStatus(f.device.id).queued,0);transport.releaseOlt(f.device.id);await sleep(5);assert.equal(calls,0);
+});
 test('ZTE web CLI requests queue FIFO without duplicate execution or overlapping sessions',async()=>{
  const f=fixture(),[,context,transport]=await vendors.loadLibrary(),seen=[];let concurrent=0,peak=0;
  const run=n=>context.withContext(f.data,f.device,()=>transport.executeOltCommands({olt:vendors.legacyDevice(f.device),commands:['show version-running']}),{cliQueue:true,transports:{commands:async()=>{concurrent++;peak=Math.max(peak,concurrent);seen.push(n);await sleep(10);concurrent--;return{success:true,outputs:[]};}}});
