@@ -39,6 +39,15 @@ test('missing module is rejected before source or dependencies are activated', t
   assert.throws(() => activate(f.current, f.source, f.backup));
   assert.equal(fs.readFileSync(path.join(f.current, 'node_modules/sentinel'), 'utf8'), 'old');
 });
+test('installer and updater reject a manifest that omits a required portal asset or virtual parameter', async t => {
+  const f = fixture(t), file = path.join(f.source, 'deploy/release-files.list');
+  const original = fs.readFileSync(file, 'utf8');
+  for (const omitted of ['public/vendor/cloudflare-speedtest-1.17.0.js', 'src/public-portal-policy.js', 'deploy/genieacs/virtual-parameters/RXPower.js']) {
+    assert(original.split('\n').includes(omitted));
+    fs.writeFileSync(file, original.split('\n').filter(row => row !== omitted).join('\n'));
+    await assert.rejects(verifyRelease(f.source), /manifest/);
+  }
+});
 test('lockfile version mismatch is rejected before runtime verification', async t => {
   const f = fixture(t), lock = JSON.parse(fs.readFileSync(path.join(f.source, 'package-lock.json'))); lock.version = '0.0.0';
   fs.writeFileSync(path.join(f.source, 'package-lock.json'), JSON.stringify(lock));

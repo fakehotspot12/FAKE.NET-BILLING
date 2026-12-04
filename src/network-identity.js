@@ -40,6 +40,7 @@ function createDirectory(data={}) {
     return explicit.length?unique(explicit):unique((byCustomerName.get(clean(user.username))||[]).filter(customer=>compatible(customer,user)));
   }
   function customerForAcs(row={}) {
+    if(row.usernameAmbiguous===true)return null;
     const bound=[...(byDevice.get(clean(row.id))||[]),...(bySerial.get(serial(row.serialNumber||row.sn))||[])],explicit=unique(bound);
     const users=(byName.get(clean(row.username))||[]).filter(user=>compatible(user,row));
     const matched=unique([...users.map(customerForUser),...(users.length?[]:(byCustomerName.get(clean(row.username))||[]).filter(customer=>compatible(customer,row)))]);
@@ -69,6 +70,7 @@ function observeAcs(data,rows=[]){
 function strictDeviceCandidate(rows=[],options={}) {
   const username=clean(options.username),ids=new Set((options.boundDeviceIds||[]).map(clean)),sns=new Set((options.boundSerialNumbers||[]).map(serial)),nas=(options.nasAliases||[]).map(clean).filter(Boolean);
   const candidates=[...new Map(rows.filter(row=>{
+    if(row.usernameAmbiguous===true)return false;
     const exact=username&&clean(row.username)===username,bound=ids.has(clean(row.id))||sns.has(serial(row.serialNumber));
     if(!exact&&!bound)return false;
     if(bound&&username&&row.username&&!exact)return false;

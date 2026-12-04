@@ -46,7 +46,7 @@ const VIRTUAL_PARAMETER_AUTO_REFRESH_RECENT_MS = Math.max(
   Number(process.env.GENIEACS_AUTO_REFRESH_RECENT_MS || 21600000) || 21600000
 );
 
-const DEFAULT_USERNAME_PARAMETERS = [
+const DEFAULT_USERNAME_PARAMETERS = [...new Set([
   'VirtualParameters.pppoeUsername',
   'VirtualParameters.pppoe',
   'VirtualParameters.pppoeUsername2',
@@ -55,8 +55,11 @@ const DEFAULT_USERNAME_PARAMETERS = [
   'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.2.Username',
   'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.3.WANPPPConnection.1.Username',
   'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.4.WANPPPConnection.1.Username',
+  'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.3.Username',
+  'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.2.WANPPPConnection.2.Username',
+  ...[1, 2, 3, 4].flatMap(connection => [1, 2, 3, 4].map(ppp => `InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${connection}.WANPPPConnection.${ppp}.Username`)),
   'Device.PPP.Interface.1.Username'
-];
+])];
 
 const DEFAULT_PPP_PASSWORD_PARAMETERS = [
   'VirtualParameters.pppoePassword',
@@ -733,17 +736,45 @@ function isVirtualParameterPath(path = '') {
 }
 
 function resolveUsernameParameter(device = {}, paths = []) {
-  const username = firstParameter(device, paths);
-  const usernameValue = cleanText(username.value);
-  if (!usernameValue || !isVirtualParameterPath(username.path)) return username;
-  for (const path of paths) {
-    const cleanPath = cleanText(path);
-    if (!cleanPath || isVirtualParameterPath(cleanPath)) continue;
-    if (cleanText(getPathValue(device, cleanPath)) === usernameValue) {
-      return { path: cleanPath, value: usernameValue };
+  const nativePaths = new Set(paths.filter(path => /\.Username$/.test(path) && !isVirtualParameterPath(path)));
+  const instances = node => Object.keys(node || {}).filter(key => /^\d+$/.test(key)).slice(0, 128);
+  for (const wan of instances(device.InternetGatewayDevice?.WANDevice)) {
+    const connections = device.InternetGatewayDevice.WANDevice[wan]?.WANConnectionDevice;
+    for (const connection of instances(connections)) {
+      for (const ppp of instances(connections[connection]?.WANPPPConnection)) {
+        nativePaths.add(`InternetGatewayDevice.WANDevice.${wan}.WANConnectionDevice.${connection}.WANPPPConnection.${ppp}.Username`);
+        if (nativePaths.size > 128) return { path: '', value: '', ambiguous: true };
+      }
     }
   }
-  return username;
+  for (const index of instances(device.Device?.PPP?.Interface)) nativePaths.add(`Device.PPP.Interface.${index}.Username`);
+  if (nativePaths.size > 128) return { path: '', value: '', ambiguous: true };
+  let nativeKnown = false;
+  const candidates = [];
+  for (const path of nativePaths) {
+    const state = getPathState(Object.hasOwn(device, path) ? { value: device[path] } : device, Object.hasOwn(device, path) ? 'value' : path);
+    if (!state.exists) continue;
+    nativeKnown = true;
+    const value = cleanText(state.value), base = path.replace(/\.Username$/, '');
+    if (!value || /bridg/i.test(getPathValue(device, base + '.ConnectionType'))) continue;
+    const enabled = !/^(?:false|0|disabled)$/i.test(getPathValue(device, base + '.Enable'));
+    const connected = enabled && /^(?:connected|up)$/i.test(getPathValue(device, base + '.ConnectionStatus') || getPathValue(device, base + '.Status'));
+    candidates.push({ path, value, enabled, connected });
+  }
+  // Native WAN identity outranks derived values, which may describe an old account.
+  const connected = candidates.filter(row => row.connected), enabled = candidates.filter(row => row.enabled);
+  const selected = connected.length ? connected : enabled.length ? enabled : candidates;
+  if (selected.length) {
+    const names = new Set(selected.map(row => row.value));
+    return names.size === 1 ? { path: selected[0].path, value: selected[0].value } : { path: '', value: '', ambiguous: true };
+  }
+  return nativeKnown ? { path: '', value: '' } : firstParameter(device, paths.filter(isVirtualParameterPath));
+}
+
+function usernameIdentityProjection(cfg = normalizeSettings({})) {
+  return [...new Set(cfg.usernameParameters.flatMap(path => /\.Username$/.test(path)
+    ? [path, ...[/^Device\./.test(path) ? 'Status' : 'ConnectionStatus', 'Enable', 'ConnectionType'].map(field => path.replace(/\.Username$/, '.' + field))]
+    : [path]))];
 }
 
 function firstValidRxPowerParameter(device = {}, paths = [], accept = () => true) {
@@ -1026,7 +1057,7 @@ function deviceListProjection(cfg = normalizeSettings({})) {
     'Device.DeviceInfo.Manufacturer'
   ]);
   [
-    cfg.usernameParameters,
+    usernameIdentityProjection(cfg),
     cfg.rxPowerParameters,
     cfg.temperatureParameters,
     cfg.wifiSsidParameters,
@@ -1081,7 +1112,7 @@ function clientCountProjection() {
 
 function deviceSummaryProjection(cfg = normalizeSettings({})) {
   const paths = new Set(['_id', '_lastInform']);
-  (cfg.usernameParameters || []).forEach((path) => cleanText(path) && paths.add(cleanText(path)));
+  usernameIdentityProjection(cfg).forEach(path => paths.add(path));
   (cfg.rxPowerParameters || []).forEach((path) => cleanText(path) && paths.add(cleanText(path)));
   (cfg.wanVlanParameters || []).forEach((path) => cleanText(path) && paths.add(cleanText(path)));
   return [...paths].join(',');
@@ -1099,7 +1130,7 @@ async function identityDevices(settings = {}, options = {}) {
   const interfaceMacPaths=['InternetGatewayDevice.LANDevice.1.LANEthernetInterfaceConfig.1.MACAddress','Device.Ethernet.Interface.1.MACAddress'];
   const opticalPaths=options.optical===true?cfg.rxPowerParameters.filter(path=>!/Password|Passphrase|PreSharedKey|Secret|Token|WLAN|WiFi|Hosts/i.test(path)).slice(0,32):[];
   const projection=['_id','_deviceId','_lastInform','_registered','_tags',
-    'InternetGatewayDevice.DeviceInfo.SerialNumber','InternetGatewayDevice.DeviceInfo.X_HW_SerialNumber','Device.DeviceInfo.SerialNumber','InternetGatewayDevice.DeviceInfo.ModelName','Device.DeviceInfo.ModelName',...interfaceMacPaths,...cfg.usernameParameters,...opticalPaths].join(',');
+    'InternetGatewayDevice.DeviceInfo.SerialNumber','InternetGatewayDevice.DeviceInfo.X_HW_SerialNumber','Device.DeviceInfo.SerialNumber','InternetGatewayDevice.DeviceInfo.ModelName','Device.DeviceInfo.ModelName',...interfaceMacPaths,...usernameIdentityProjection(cfg),...opticalPaths].join(',');
   // Background-only read: no CWMP refresh, WiFi/host scan or credentials projection.
   const raw=await requestJson(cfg,'/devices/',{timeoutMs:4000,maxResponseBytes:8*1024*1024,query:{query:JSON.stringify(usernameSuffixExclusionQuery(cfg)),projection,limit:'10001'}});
   if(!Array.isArray(raw)||raw.length>10000)throw new Error('Daftar identitas ACS melebihi batas aman');
@@ -1114,7 +1145,7 @@ async function removalDevicesBySerial(settings={},serialNumber=''){
   if(!/^[A-Z0-9]{12}$/.test(sn))throw new Error('Serial modem tidak valid');
   const values=[sn];if(/^[A-Z]{4}[A-F0-9]{8}$/.test(sn))values.push(Buffer.from(sn.slice(0,4),'ascii').toString('hex').toUpperCase()+sn.slice(4));
   const paths=['_deviceId._SerialNumber','InternetGatewayDevice.DeviceInfo.SerialNumber._value','InternetGatewayDevice.DeviceInfo.X_HW_SerialNumber._value','Device.DeviceInfo.SerialNumber._value','VirtualParameters.getSerialNumber._value'];
-  const projection=['_id','_deviceId','_lastInform','_registered','_tags',...paths.filter(path=>path!=='_deviceId._SerialNumber').map(path=>path.replace(/\._value$/,'')),...cfg.usernameParameters].join(',');
+  const projection=['_id','_deviceId','_lastInform','_registered','_tags',...paths.filter(path=>path!=='_deviceId._SerialNumber').map(path=>path.replace(/\._value$/,'')),...usernameIdentityProjection(cfg)].join(',');
   const expression='^(?:'+values.join('|')+')$',query={$or:[...paths.map(path=>({[path]:{$regex:expression,$options:'i'}})),{_id:{$regex:'-(?:'+values.join('|')+')$',$options:'i'}}]},raw=await requestJson(cfg,'/devices/',{timeoutMs:4000,maxResponseBytes:256*1024,query:{query:JSON.stringify(query),projection,limit:'6'}});
   if(!Array.isArray(raw)||raw.length>5)throw new Error('Identitas ACS ambigu');
   const rows=raw.map(device=>({id:cleanText(device._id),serialNumber:normalizeSerialNumber(cleanText(device._deviceId?._SerialNumber)||getPathValue(device,'InternetGatewayDevice.DeviceInfo.SerialNumber')||getPathValue(device,'Device.DeviceInfo.SerialNumber')||getPathValue(device,'InternetGatewayDevice.DeviceInfo.X_HW_SerialNumber')||getPathValue(device,'VirtualParameters.getSerialNumber')||cleanText(device._id).split('-').at(-1)),
@@ -1129,7 +1160,7 @@ async function removalDevicesByMac(settings={},macAddress=''){
   if(!/^[A-F0-9]{12}$/.test(mac)||/^0{12}$|^F{12}$/.test(mac)||(parseInt(mac.slice(0,2),16)&1)!==0)throw new Error('MAC ONU tidak valid');
   const paths=['InternetGatewayDevice.LANDevice.1.LANEthernetInterfaceConfig.1.MACAddress','Device.Ethernet.Interface.1.MACAddress'];
   const values=[mac,mac.match(/../g).join(':'),mac.match(/../g).join('-')],expression='^(?:'+values.join('|')+')$';
-  const projection=['_id','_deviceId','_lastInform','_registered','_tags',...paths,...cfg.usernameParameters].join(',');
+  const projection=['_id','_deviceId','_lastInform','_registered','_tags',...paths,...usernameIdentityProjection(cfg)].join(',');
   const raw=await requestJson(cfg,'/devices/',{timeoutMs:4000,maxResponseBytes:256*1024,query:{query:JSON.stringify({$or:paths.map(path=>({[path+'._value']:{$regex:expression,$options:'i'}}))}),projection,limit:'6'}});
   if(!Array.isArray(raw)||raw.length>5)throw new Error('Identitas MAC ACS ambigu');
   const rows=raw.map(device=>({id:cleanText(device._id),serialNumber:normalizeSerialNumber(cleanText(device._deviceId?._SerialNumber)),username:resolveUsernameParameter(device,cfg.usernameParameters).value,lastInform:cleanText(device._lastInform),registered:cleanText(device._registered),tags:safeTags(device._tags),interfaceMacs:paths.map(path=>cleanText(getPathValue(device,path)).toUpperCase().replace(/[:-]/g,''))}));
@@ -1140,7 +1171,7 @@ async function removalDevicesForAccount(settings={},username=''){
   const cfg=normalizeSettings(settings),name=cleanText(username);if(!configured(cfg))throw new Error('Koneksi ACS belum aktif');
   if(!name||name.length>128)throw new Error('Akun ACS tidak valid');
   const paths=['InternetGatewayDevice.LANDevice.1.LANEthernetInterfaceConfig.1.MACAddress','Device.Ethernet.Interface.1.MACAddress'];
-  const projection=['_id','_deviceId','_lastInform','_registered','_tags',...paths,...cfg.usernameParameters].join(',');
+  const projection=['_id','_deviceId','_lastInform','_registered','_tags',...paths,...usernameIdentityProjection(cfg)].join(',');
   if(cfg.usernameParameters.some(path=>path.includes('*')))throw new Error('Path akun ACS harus spesifik sebelum penghapusan');
   const expression='^'+name.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'$';
   const raw=await requestJson(cfg,'/devices/',{timeoutMs:4000,maxResponseBytes:256*1024,query:{query:JSON.stringify({$or:cfg.usernameParameters.map(path=>({[path+'._value']:{$regex:expression,$options:'i'}}))}),projection,limit:'6'}});
@@ -1165,6 +1196,7 @@ function recentPendingProjection(cfg = normalizeSettings({})) {
     'Device.DeviceInfo.ProductClass',
     'Device.DeviceInfo.Manufacturer'
   ]);
+  usernameIdentityProjection(cfg).forEach(path => paths.add(path));
   (cfg.usernameParameters || []).forEach((path) => {
     const usernamePath = cleanText(path);
     if (!usernamePath) return;
@@ -1785,7 +1817,8 @@ function normalizeDevice(device = {}, settings = {}) {
   const lastInform = cleanText(device._lastInform);
   const registered = cleanText(device._registered);
   const lastInformTime = Date.parse(lastInform);
-  const online = Number.isFinite(lastInformTime) && Date.now() - lastInformTime <= 15 * 60 * 1000;
+  const now = Date.now();
+  const online = Number.isFinite(lastInformTime) && lastInformTime <= now + 30000 && now - lastInformTime <= 15 * 60 * 1000;
   const clientUpdatedAt = clientSnapshotTimestamp(device);
   const tags = safeTags(device._tags);
   return {
@@ -1798,6 +1831,7 @@ function normalizeDevice(device = {}, settings = {}) {
     manufacturer,
     username: username.value,
     usernameParameter: username.path,
+    usernameAmbiguous: username.ambiguous === true,
     ipAddress: pppIpAddress.value,
     ipAddressParameter: pppIpAddress.path,
     rxPower: rxPower.value,
@@ -2003,7 +2037,8 @@ function searchQuery(search = '') {
       { 'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.2.WANIPConnection.1.ExternalIPAddress._value': matcher },
       { 'Device.PPP.Interface.1.IPCP.LocalIPAddress._value': matcher },
       { 'Device.IP.Interface.1.IPv4Address.1.IPAddress._value': matcher },
-      { 'Device.IP.Interface.2.IPv4Address.1.IPAddress._value': matcher }
+      { 'Device.IP.Interface.2.IPv4Address.1.IPAddress._value': matcher },
+      ...DEFAULT_USERNAME_PARAMETERS.map(path => ({ [path + '._value']: matcher }))
     ]
   };
 }

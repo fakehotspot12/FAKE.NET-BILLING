@@ -1,17 +1,19 @@
 'use strict';
+const wifiKuSpeedtest = require('./wifiku-speedtest');
 
 const fs = require('fs/promises');
 const http = require('http');
+const crypto = require('crypto');
 const path = require('path');
 const net = require('net');
 const { URL } = require('url');
 const packageInfo = require('../package.json');
+const portalPolicy = require('./public-portal-policy');
 
 const SUBWEB_KIND = String(process.env.SUBWEB_KIND || 'all').trim().toLowerCase();
 const HOST = process.env.SUBWEB_HOST || process.env.HOST || '0.0.0.0';
 const BILLING_BASE_URL = process.env.BILLING_BASE_URL || `http://127.0.0.1:${Number(process.env.PORT || 8891)}`;
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
-const UPLOAD_ROOT = path.join(__dirname, '..', 'data', 'uploads');
 const SUBWEB_PORTS = {
   isolir: Number(process.env.ISOLIR_PORT || 8892),
   voucher: Number(process.env.VOUCHER_PORT || 8893),
@@ -114,6 +116,9 @@ const SUBWEB_CONFIG = {
       '/wifiku.html',
       '/wifiku.css',
       '/wifiku.js',
+      '/wifiku-theme.js',
+      '/wifiku-speedtest.js',
+      '/vendor/cloudflare-speedtest-1.17.0.js',
       '/support-chat.svg',
       ...PAYMENT_FILES,
       ...COMMON_FILES
@@ -150,6 +155,9 @@ const ALL_PUBLIC_FILES = new Set([
   '/wifiku.html',
   '/wifiku.css',
   '/wifiku.js',
+  '/wifiku-theme.js',
+  '/wifiku-speedtest.js',
+  '/vendor/cloudflare-speedtest-1.17.0.js',
   '/support-chat.svg',
   '/payment-invoice.html',
   '/payment-invoice.css',
@@ -213,9 +221,11 @@ function clientAddress(req = {}) {
 
 function applySecurityHeaders(req = {}, res = {}) {
   if (!res || typeof res.setHeader !== 'function') return;
+  const speedtestTarget = ['wifiku', 'all'].includes(SUBWEB_KIND) ? ' https://speed.cloudflare.com' : '';
   const headers = {
     'X-Frame-Options': 'DENY',
     'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; font-src 'self' data:; connect-src 'self'${speedtestTarget}; frame-src https://www.google.com https://maps.google.com; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self' http: https:`,
     'Referrer-Policy': 'strict-origin-when-cross-origin',
     'Permissions-Policy': 'camera=(self), microphone=(), geolocation=(self)'
   };
@@ -320,7 +330,8 @@ async function subwebBrandingMeta(req = {}) {
     const title = String(branding.businessName || 'ISP Billing').trim() || 'ISP Billing';
     const description = String(branding.appSubtitle || 'Billing ISP dan RT/RW Net').trim() || 'Billing ISP dan RT/RW Net';
     const icon = String(branding.logoUrl || '/fakenet-logo.png').trim() || '/fakenet-logo.png';
-    const image = '/branding-preview.png';
+    const logoVersion = crypto.createHash('sha1').update(icon).digest('hex').slice(0, 16);
+    const image = `/branding-preview.png?v=${logoVersion}`;
     return {
       title: escapeHtmlAttribute(title),
       description: escapeHtmlAttribute(description),
@@ -339,8 +350,8 @@ async function subwebBrandingMeta(req = {}) {
   }
 }
 
-async function subwebMetaTags(req = {}) {
-  const meta = await subwebBrandingMeta(req);
+async function subwebMetaTags(req = {}, brandingMeta) {
+  const meta = brandingMeta || await subwebBrandingMeta(req);
   return [
     `<meta name="description" content="${meta.description}">`,
     '<meta property="og:type" content="website">',
@@ -365,7 +376,7 @@ async function subwebRuntimeBody(ext = '', body = Buffer.alloc(0), req = {}) {
   if (next.includes('__FAKENET_META_')) {
     const meta = await subwebBrandingMeta(req);
     next = next
-      .replace(/__FAKENET_META_TAGS__/g, await subwebMetaTags(req))
+      .replace(/__FAKENET_META_TAGS__/g, await subwebMetaTags(req, meta))
       .replace(/__FAKENET_META_TITLE__/g, meta.title)
       .replace(/__FAKENET_META_DESCRIPTION__/g, meta.description)
       .replace(/__FAKENET_META_ICON__/g, meta.icon)
@@ -399,12 +410,14 @@ function normalizePublicUrl(value = '', fallbackPath = '/') {
 }
 
 function subwebUrls(req) {
-  const isolir = normalizePublicUrl(PUBLIC_URLS.isolir, '/isolir') || urlWithPort(req, SUBWEB_PORTS.isolir, '/isolir');
+  const host = new URL(requestOrigin(req)).hostname.replace(/^\[|\]$/g, '');
+  const configured = net.isIP(host) || host === 'localhost' ? {} : PUBLIC_URLS;
+  const isolir = normalizePublicUrl(configured.isolir, '/isolir') || urlWithPort(req, SUBWEB_PORTS.isolir, '/isolir');
   return {
     isolir,
-    voucher: normalizePublicUrl(PUBLIC_URLS.voucher, '/voucher') || urlWithPort(req, SUBWEB_PORTS.voucher, '/voucher'),
-    wifiku: normalizePublicUrl(PUBLIC_URLS.wifiku, '/wifiku') || urlWithPort(req, SUBWEB_PORTS.wifiku, '/wifiku'),
-    payment: normalizePublicUrl(PUBLIC_URLS.payment, '/payment-invoice.html') || new URL('/payment-invoice.html', isolir).toString()
+    voucher: normalizePublicUrl(configured.voucher, '/voucher') || urlWithPort(req, SUBWEB_PORTS.voucher, '/voucher'),
+    wifiku: normalizePublicUrl(configured.wifiku, '/wifiku') || urlWithPort(req, SUBWEB_PORTS.wifiku, '/wifiku'),
+    payment: normalizePublicUrl(configured.payment, '/payment-invoice.html') || new URL('/payment-invoice.html', isolir).toString()
   };
 }
 
@@ -427,38 +440,7 @@ function redirectKnownSubweb(req, res, pathname = '') {
 
 async function serveStatic(req, res, pathname = '') {
   if (pathname.startsWith('/uploads/')) {
-    const relative = pathname.slice('/uploads/'.length);
-    if (!relative || relative.includes('\0') || relative.split('/').some((part) => part === '..')) {
-      notFound(res);
-      return;
-    }
-    const filePath = path.normalize(path.join(UPLOAD_ROOT, relative));
-    if (!filePath.startsWith(UPLOAD_ROOT)) {
-      notFound(res);
-      return;
-    }
-    try {
-      const stat = await fs.stat(filePath);
-      const ext = path.extname(filePath).toLowerCase();
-      if (!stat.isFile() || !['.png', '.jpg', '.jpeg', '.webp'].includes(ext)) {
-        notFound(res);
-        return;
-      }
-      const body = await fs.readFile(filePath);
-      res.writeHead(200, {
-        'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-        'Content-Length': body.length,
-        'Cache-Control': 'public, max-age=86400'
-      });
-      res.end(body);
-    } catch (error) {
-      if (error.code === 'ENOENT') {
-        notFound(res);
-        return;
-      }
-      console.error(`Subweb upload error: ${error.message || error}`);
-      sendJson(res, 500, { ok: false, error: 'Subweb gagal membaca upload' });
-    }
+    proxyToBilling(req, res);
     return;
   }
   const publicPath = mappedStaticPath(pathname);
@@ -517,15 +499,20 @@ function proxyToBilling(req, res) {
   }
   const proxyReq = http.request(target, {
     method: req.method,
-    headers
+    headers,
+    timeout: 65000
   }, (proxyRes) => {
     const responseHeaders = { ...proxyRes.headers };
     delete responseHeaders['transfer-encoding'];
     res.writeHead(proxyRes.statusCode || 502, responseHeaders);
     proxyRes.pipe(res);
+    res.on('close', () => proxyRes.destroy());
   });
+  proxyReq.on('timeout', () => proxyReq.destroy(new Error('Upstream timeout')));
+  req.on('aborted', () => proxyReq.destroy());
   proxyReq.on('error', (error) => {
     console.error(`Subweb proxy error: ${error.message || error}`);
+    if (res.headersSent || res.destroyed) { res.destroy(); return; }
     sendJson(res, 502, {
       ok: false,
       error: 'Billing utama tidak bisa dihubungi'
@@ -534,20 +521,18 @@ function proxyToBilling(req, res) {
   req.pipe(proxyReq);
 }
 
-function shouldProxy(pathname = '') {
-  return pathname.startsWith('/api/')
-    || pathname === '/branding-logo'
-    || pathname === '/branding-preview.png'
-    || pathname === '/manifest.webmanifest'
-    || pathname.startsWith('/payment-gateway/')
-    || pathname === '/payment-gateway'
-    || pathname.startsWith('/webhook/');
+function shouldProxy(pathname = '', method = 'GET') {
+  return portalPolicy.proxyAllowed(SUBWEB_KIND, method, pathname);
 }
 
 const server = http.createServer(async (req, res) => {
   try {
     applySecurityHeaders(req, res);
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    if (['wifiku', 'all'].includes(SUBWEB_KIND) && wifiKuSpeedtest.serve(req, res, url, { clientIp: clientAddress(req), origin: requestOrigin(req) })) return;
+    let pathname;
+    try { pathname = decodeURIComponent(url.pathname); }
+    catch { sendJson(res, 400, { ok: false, error: 'Alamat halaman tidak valid' }); return; }
     if (req.method === 'OPTIONS') {
       res.writeHead(204, { 'Cache-Control': 'no-store' });
       res.end();
@@ -562,7 +547,7 @@ const server = http.createServer(async (req, res) => {
       });
       return;
     }
-    if (shouldProxy(url.pathname)) {
+    if (shouldProxy(url.pathname, req.method)) {
       proxyToBilling(req, res);
       return;
     }
@@ -570,16 +555,18 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 405, { ok: false, error: 'Method tidak didukung di subweb' });
       return;
     }
-    if (redirectKnownSubweb(req, res, decodeURIComponent(url.pathname))) {
+    if (redirectKnownSubweb(req, res, pathname)) {
       return;
     }
-    await serveStatic(req, res, decodeURIComponent(url.pathname));
+    await serveStatic(req, res, pathname);
   } catch (error) {
     console.error(`Subweb request error: ${error.message || error}`);
     sendJson(res, 500, { ok: false, error: 'Subweb error' });
   }
 });
 
+server.headersTimeout = 15000;
+server.requestTimeout = 30000;
 if (require.main === module) server.listen(PORT, HOST, () => {
   console.log(`FAKE.NET Billing subweb ${SUBWEB_KIND} berjalan di http://${HOST}:${PORT}`);
   console.log(`Proxy API subweb menuju ${BILLING_BASE_URL}`);

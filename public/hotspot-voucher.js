@@ -697,6 +697,7 @@ function currentPage() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+  document.getElementById('os_link_refresh')?.addEventListener('click', () => window.location.reload());
   configureVoucherNavigation();
   const page = currentPage();
   if (page === 'buy') initBuyPage();

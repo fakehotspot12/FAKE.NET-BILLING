@@ -7,7 +7,8 @@
     <title>WifiKu - __FAKENET_META_TITLE__</title>
     __FAKENET_META_TAGS__
     <link id="appFavicon" rel="icon" href="__FAKENET_META_ICON__">
-    <link rel="stylesheet" href="/wifiku.css?v=fakenet-billing-__FAKENET_APP_VERSION__&ui=ticket-ux-20261114">
+    <script src="/wifiku-theme.js?ui=speedtest-setting-20261204"></script>
+    <link rel="stylesheet" href="/wifiku.css?v=fakenet-billing-__FAKENET_APP_VERSION__&ui=speedtest-setting-20261204">
   </head>
   <body>
     <main class="wifiku-shell">
@@ -20,6 +21,7 @@
           </div>
         </div>
         <div class="wifiku-head-actions">
+          <button id="wifikuThemeButton" class="wifiku-theme-button" type="button" title="Ubah tema" aria-label="Ubah tema"><span class="theme-toggle-icon" aria-hidden="true"></span></button>
           <button id="supportButton" class="support-icon-button" type="button" title="Bantuan" aria-label="Bantuan" hidden><img src="/support-chat.svg" alt=""><span id="supportUnread" hidden></span></button>
         <div class="account-menu" hidden id="accountMenuWrap">
           <button id="accountMenuButton" class="account-menu-button" type="button" aria-expanded="false">
@@ -196,6 +198,11 @@
               <h2>WiFi</h2>
             </div>
           </div>
+          <div class="wifi-section-tabs is-single" role="tablist" aria-label="WiFi dan kecepatan">
+            <button id="wifiSettingsTab" type="button" role="tab" aria-selected="true" aria-controls="wifiSettingsPanel" data-wifi-section="settings">Pengaturan WiFi</button>
+            <button id="wifiSpeedTab" type="button" role="tab" aria-selected="false" aria-controls="wifiSpeedPanel" tabindex="-1" data-wifi-section="speed" hidden>Tes Kecepatan</button>
+          </div>
+          <div id="wifiSettingsPanel" role="tabpanel" aria-labelledby="wifiSettingsTab">
           <p class="section-helper">Ubah SSID atau password WiFi utama pelanggan. Perubahan modem diterapkan setelah perangkat merespons dari GenieACS.</p>
           <div class="modem-brief-grid">
             <div class="modem-brief-card status-card">
@@ -230,6 +237,25 @@
             <button id="rebootButton" class="danger" type="button">Reboot Modem</button>
           </div>
           <p class="section-helper wifi-control-note">Reboot hanya digunakan jika internet atau WiFi pelanggan perlu disegarkan.</p>
+          </div>
+          <div id="wifiSpeedPanel" class="wifi-speed-panel" role="tabpanel" aria-labelledby="wifiSpeedTab" hidden>
+            <header class="speed-brand"><strong id="wifiSpeedBusiness">Internet</strong><span>Tes Kecepatan Internet</span></header>
+            <div class="speed-meter">
+              <canvas id="wifiSpeedGauge" width="600" height="440" aria-hidden="true"></canvas>
+              <div id="wifiSpeedGoSlot" class="speed-go-slot"></div>
+              <div class="speed-meter-reading"><span id="wifiSpeedPhase">Tes Kecepatan</span><strong id="wifiSpeedCurrent">—</strong><small>Mbps</small></div>
+            </div>
+            <div class="speed-finished"><span class="speed-done-mark" aria-hidden="true"></span><div><strong>Hasil Tes</strong><time id="wifiSpeedFinishedAt"></time></div></div>
+            <div class="speed-results">
+              <div class="speed-download"><span>Download</span><strong id="wifiSpeedDownload">—</strong><small>Mbps</small></div>
+              <div class="speed-upload"><span>Upload</span><strong id="wifiSpeedUpload">—</strong><small>Mbps</small></div>
+              <div><span>Latensi</span><strong id="wifiSpeedLatency">—</strong><small>ms</small></div>
+            </div>
+            <div id="wifiSpeedControls" class="speed-controls"><button id="wifiSpeedStart" type="button">GO</button></div>
+            <dl class="speed-test-meta"><div><dt>Asal</dt><dd id="wifiSpeedOriginName">Internet</dd><dd class="speed-ip">IP <span id="wifiSpeedPublicIp">—</span></dd><dd><small>Perangkat ini</small></dd></div><div><dt>Tujuan</dt><dd><button id="wifiSpeedServerButton" class="speed-server-button" type="button" aria-haspopup="dialog" aria-controls="wifiSpeedServerDialog"><span id="wifiSpeedServerName">Internet</span><small id="wifiSpeedServerHint">Lokal · Ubah server</small></button></dd></div></dl>
+            <p id="wifiSpeedStatus" class="speed-status" role="status">Siap diuji.</p>
+            <p class="speed-disclaimer">Tes menggunakan kuota internet. Hasil dipengaruhi WiFi, perangkat, dan kondisi jaringan.</p>
+          </div>
         </section>
 
         <section class="panel compact account-tab-panel" data-wifiku-panel="account" hidden>
@@ -295,6 +321,14 @@
         </div>
       </form>
     </dialog>
+    <dialog id="wifiSpeedServerDialog">
+      <form method="dialog" id="wifiSpeedServerForm" class="dialog-card">
+        <div class="dialog-head-row"><h2>Pilih Server Uji</h2><button id="wifiSpeedServerClose" type="button" aria-label="Tutup pilihan server">×</button></div>
+        <label class="speed-server-option"><input name="speedServer" type="radio" value="billing" checked><span><strong id="wifiSpeedBillingServerName">Internet</strong><small>Lokal</small></span></label>
+        <label class="speed-server-option"><input name="speedServer" type="radio" value="cloudflare"><span><strong>Cloudflare Edge</strong><small>Luar</small></span></label>
+        <div class="dialog-actions"><button type="submit">Gunakan Server</button></div>
+      </form>
+    </dialog>
     <dialog id="usageDialog">
       <div class="dialog-card detail-dialog-card">
         <div class="dialog-head-row">
@@ -316,7 +350,7 @@
     <dialog id="accountDialog">
       <form method="dialog" id="accountForm" class="dialog-card">
         <h2>Akun Saya</h2>
-        <p class="muted">Data pelanggan hanya dapat diperbarui oleh admin. Nomor WhatsApp tetap menjadi identitas OTP.</p>
+        <p class="muted">Hubungi admin untuk memperbarui data pelanggan.</p>
         <div class="account-form-grid">
           <label><span>Nama</span><input name="name" readonly required maxlength="120"></label>
           <label><span>Nomor KTP</span><input name="ktp" readonly inputmode="numeric" maxlength="32"></label>
@@ -335,13 +369,13 @@
               </div>
               <div class="customer-house-photo-wrap">
                 <strong>Foto Rumah</strong>
-                <img id="customerHousePhoto" alt="Foto rumah pelanggan">
+                <img id="customerHousePhoto" alt="Foto rumah pelanggan" hidden>
               </div>
             </div>
           </div>
         </div>
         <div class="dialog-actions">
-          <button value="cancel" type="button" id="closeAccountDialog">Batal</button>
+          <button value="cancel" type="button" id="closeAccountDialog">Tutup</button>
         </div>
       </form>
     </dialog>
@@ -351,6 +385,6 @@
       <div id="supportBody" class="support-body"></div>
     </dialog>
     <div id="toast" class="toast"></div>
-    <script src="/wifiku.js?v=fakenet-billing-__FAKENET_APP_VERSION__&ui=ticket-ux-20261114" defer></script>
+    <script src="/wifiku.js?v=fakenet-billing-__FAKENET_APP_VERSION__&ui=speedtest-setting-20261204" defer></script>
   </body>
 </html>

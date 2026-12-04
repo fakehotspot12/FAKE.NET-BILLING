@@ -169,7 +169,7 @@ function completeVoucherLogin(payload = {}) {
       type: 'fnb:voucher-login',
       username: payload.username,
       password: payload.password || payload.username
-    }, '*');
+    }, window.location.origin);
     window.setTimeout(() => window.close(), 350);
     return true;
   }

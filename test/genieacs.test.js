@@ -1584,7 +1584,8 @@ test('uses a compact registration and PPP projection for recent ONT detection', 
   assert.match(projection, /WANPPPConnection\.1\.Username/);
   assert.match(projection, /ExternalIPAddress/);
   assert.doesNotMatch(projection, /KeyPassphrase|AssociatedDevice/);
-  assert.equal(projection.length < 4600, true);
+  assert.equal(projection.length < 14000, true);
+  assert(genieAcs._internal.projectionChunks(projection).every(chunk => chunk.length <= 3500));
 });
 
 test('splits the GenieACS list projection without requesting full device documents', () => {

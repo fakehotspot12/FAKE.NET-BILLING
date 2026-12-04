@@ -13,6 +13,28 @@ dikenali ditahan untuk pemeriksaan; sesi pelanggan tidak dikick oleh patch ini.
 
 ## Quick Install
 
+### Kelengkapan Paket
+
+Installer dan updater menggunakan manifest rilis yang sama, termasuk modul portal,
+aset browser, mesin speedtest beserta lisensinya, dan 26 Virtual Parameters.
+Paket yang tidak lengkap ditolak sebelum aktivasi. Dependency runtime diperiksa
+bersama lockfile; konfigurasi, akun, parameter vendor dan tampilan ACS existing
+tidak diganti dengan konfigurasi instalasi lain.
+
+Speedtest WifiKu tersedia melalui **GenieACS > Setting > WifiKu > Aktifkan
+Speedtest**, default **nonaktif**. Pilihan yang sudah disimpan tetap berlaku saat
+update. Tes berjalan dari HP/komputer pelanggan, dengan tujuan server billing
+instalasi tersebut atau Cloudflare Edge. Akses melalui tunnel juga mengukur jalur
+tunnel, bukan hanya jaringan ISP. Tidak ada pembatas Mbps; batas durasi, ukuran
+transfer dan konkurensi tetap melindungi server. Fitur ini tidak memerlukan
+service tambahan atau tugas diagnostik modem. Satu hasil terakhir disimpan per
+pelanggan di browser dan diganti setelah tes berikutnya berhasil.
+
+Jadwal penerbitan invoice bernilai **0** berarti otomatisasi penerbitan invoice
+dan pengiriman invoice tertunda belum berjalan. Pengaturan reminder/isolir tetap
+mengikuti nilainya masing-masing. Jadwal nonnol dan penahanan migrasi yang sudah
+disimpan tidak diubah oleh pembaruan.
+
 Gunakan VM/VPS baru **Ubuntu 24.04 LTS atau Debian 12**, berbasis systemd. Hanya dua versi OS tersebut yang didukung untuk install, repair dan update. Jalankan semua perintah sebagai `root`.
 
 ### Ubuntu/Debian

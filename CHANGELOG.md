@@ -2,6 +2,24 @@
 
 Semua perubahan penting FAKE.NET Billing dicatat di file ini.
 
+## [4.8.4] - 2026-12-04
+
+### Added
+
+- Speedtest opsional di WifiKu dengan tujuan server billing setempat atau Cloudflare Edge, tampilan terang/gelap, dan satu hasil terakhir per pelanggan di browser. Aktifkan dari GenieACS > Setting > WifiKu; default nonaktif. Pengujian berasal dari perangkat pelanggan, bukan diagnostik modem, dan tidak membatasi kecepatan Mbps.
+
+### Fixed
+
+- Identitas pelanggan GenieACS mengutamakan akun WAN asli yang terverifikasi, bukan Virtual Parameter yang tertinggal. Akun yang ambigu tidak ditautkan secara tebakan; cache daftar, pencarian dan integrasi mengikuti identitas yang sama.
+- Nilai nol pada jadwal penerbitan invoice menghentikan penerbitan otomatis dan pengiriman invoice tertunda. Jadwal nonnol dan penahanan migrasi yang sudah tersimpan tetap dipertahankan.
+- Tombol batch reboot/hapus ONU hanya muncul setelah pemilihan, dengan ukuran yang sesuai pada desktop dan mobile. Konfirmasi, pemeriksaan target dan alur integrasi penghapusan tidak berubah.
+
+### Security And Maintenance
+
+- Membatasi API dan metode yang dapat diakses melalui portal publik, melindungi unggahan privat, serta memvalidasi ulang sesi dan akses pelanggan. Logout WifiKu mencabut sesi server, tanpa mengubah kebijakan OTP tiap instalasi.
+- Speedtest memakai izin singkat, pemeriksaan origin, batas durasi/ukuran dan konkurensi. Saat dinonaktifkan, tab disembunyikan dan backend menolak pengujian; tidak menambah polling modem atau riwayat hasil ke database.
+- Installer/updater memverifikasi modul portal, aset speedtest beserta lisensinya, dependency runtime dan seluruh 26 Virtual Parameters. Tidak ada service atau dependency npm baru. Konfigurasi ACS existing, data pelanggan, transaksi dan pengaturan operasional tetap dipertahankan.
+
 ## [4.8.3] - 2026-12-03
 
 ### Improved

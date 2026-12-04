@@ -97,6 +97,8 @@ const license = require('./license');
 const redisCache = require('./redis-cache');
 const secureSecrets = require('./secure-secrets');
 const { BoundedJsonCache } = require('./bounded-json-cache');
+const portalPolicy = require('./public-portal-policy');
+const wifiKuSpeedtest = require('./wifiku-speedtest');
 const { WhatsAppQueue, messagePriority } = require('./whatsapp-queue');
 const { createGatewayRecovery, restartLocalGateway } = require('./whatsapp-recovery');
 const paymentPromise = require('./payment-promise');
@@ -230,6 +232,7 @@ const xenditWithdrawRequests = new Map();
 const wifiKuOtpChallenges = new Map();
 const wifiKuOtpRateLimits = new Map();
 const wifiKuSessions = new Map();
+const wifiKuLoginRateLimits = new Map();
 const publicInvoiceLookupRateLimits = new Map();
 const publicVoucherOrderRateLimits = new Map();
 const loginRateLimits = new Map();
@@ -526,6 +529,7 @@ function pruneVolatileRateLimitMaps(now = Date.now()) {
   pruneRateLimitMap(publicInvoiceLookupRateLimits, PUBLIC_INVOICE_LOOKUP_WINDOW_MS, now);
   pruneRateLimitMap(publicVoucherOrderRateLimits, PUBLIC_VOUCHER_ORDER_WINDOW_MS, now);
   pruneRateLimitMap(loginRateLimits, LOGIN_RATE_LIMIT_WINDOW_MS, now);
+  pruneRateLimitMap(wifiKuLoginRateLimits, 60_000, now);
 }
 
 const rateLimitCleanupTimer = setInterval(pruneVolatileRateLimitMaps, RATE_LIMIT_CLEANUP_INTERVAL_MS);
@@ -565,6 +569,12 @@ function wifiKuOtpRateLimit(req = {}, phone = '') {
 function clearWifiKuOtpPhoneRateLimit(phone = '') {
   const phoneKey = normalizeIndonesianPhone(phone);
   if (phoneKey) wifiKuOtpRateLimits.delete(`phone:${phoneKey}`);
+}
+function wifiKuLoginAllowed(req, phone) {
+  const limits = [[`ip:${requestClientIp(req)}`, 60], [`phone:${phone}`, 10]];
+  for (const [key, max] of limits) if (!rateLimitBucket(wifiKuLoginRateLimits, key, { windowMs: 60_000, max, record: false }).allowed) return false;
+  for (const [key, max] of limits) rateLimitBucket(wifiKuLoginRateLimits, key, { windowMs: 60_000, max });
+  return true;
 }
 
 function clearWifiKuOtpChallenges(customerId = '', phone = '') {
@@ -1294,6 +1304,7 @@ async function serveBrandingLogo(req, res) {
   res.end();
 }
 
+let brandingPreviewCache = { key: '', promise: null };
 async function serveBrandingPreview(req, res) {
   let settings = {};
   try {
@@ -1304,7 +1315,9 @@ async function serveBrandingPreview(req, res) {
   }
   try {
     const source = await readPublicLogoBuffer(settings);
-    const png = await sharp(source, { failOn: 'none', limitInputPixels: 20_000_000 })
+    const key = crypto.createHash('sha256').update(source).digest('hex');
+    if (brandingPreviewCache.key !== key) {
+      const promise = sharp(source, { failOn: 'none', limitInputPixels: 20_000_000 })
       .rotate()
       .resize(512, 512, {
         fit: 'contain',
@@ -1313,6 +1326,10 @@ async function serveBrandingPreview(req, res) {
       })
       .png({ compressionLevel: 9 })
       .toBuffer();
+      brandingPreviewCache = { key, promise };
+      promise.catch(() => { if (brandingPreviewCache.promise === promise) brandingPreviewCache = { key: '', promise: null }; });
+    }
+    const png = await brandingPreviewCache.promise;
     const hash = crypto.createHash('sha1').update(png).digest('hex').slice(0, 16);
     const etag = `W/"branding-preview-${hash}"`;
     if (req.headers['if-none-match'] === etag) {
@@ -3307,6 +3324,7 @@ function wifiKuSettings(data = {}) {
   const settings = data.settings?.wifiKu && typeof data.settings.wifiKu === 'object' ? data.settings.wifiKu : {};
   return {
     enabled: settings.enabled !== false,
+    speedtestEnabled: settings.speedtestEnabled === true,
     publicPath: String(settings.publicPath || '/wifiku').trim() || '/wifiku',
     requireOtp: settings.requireOtp !== false,
     otpTtlMinutes: clampInteger(settings.otpTtlMinutes, 1, 30, 5),
@@ -3335,13 +3353,19 @@ function wifiKuTokenFromRequest(req) {
   const match = header.match(/^Bearer\s+(.+)$/i);
   return match ? match[1].trim() : '';
 }
+function revokeWifiKuSession(token) { return wifiKuSessions.delete(String(token || '')); }
 
 function createWifiKuSession(data = {}, customer = {}) {
   const settings = wifiKuSettings(data);
+  cleanupWifiKuAuth();
+  const existing = [...wifiKuSessions.entries()].filter(([, session]) => session.customerId === customer.id);
+  for (const [token] of existing.slice(0, Math.max(0, existing.length - 7))) wifiKuSessions.delete(token);
+  while (wifiKuSessions.size >= 10000) wifiKuSessions.delete(wifiKuSessions.keys().next().value);
   const token = crypto.randomBytes(32).toString('hex');
   wifiKuSessions.set(token, {
     customerId: customer.id,
     phone: normalizeIndonesianPhone(customer.phone || customer.whatsapp || ''),
+    otpVerified: settings.requireOtp,
     expiresAt: Date.now() + settings.sessionTtlHours * 60 * 60 * 1000
   });
   return token;
@@ -3362,9 +3386,9 @@ async function requireWifiKuSession(req, res) {
     return null;
   }
   const customer = (data.customers || []).find((item) => item.id === session.customerId);
-  if (!customer) {
+  if (wifiKuSessions.get(token) !== session || !portalPolicy.sessionValid(session, customer, settings, normalizeIndonesianPhone(customer?.phone || customer?.whatsapp || ''))) {
     wifiKuSessions.delete(token);
-    sendJson(res, 401, { error: 'Pelanggan tidak ditemukan' });
+    sendJson(res, 401, { error: 'Sesi WifiKu berakhir. Silakan masuk kembali.' });
     return null;
   }
   session.expiresAt = Date.now() + settings.sessionTtlHours * 60 * 60 * 1000;
@@ -3406,7 +3430,7 @@ function publicWifiKuCustomer(data = {}, customer = {}, radiusUser = {}) {
     locationUrl: customer.locationUrl || (customer.latitude && customer.longitude
       ? `https://www.google.com/maps?q=${encodeURIComponent(`${customer.latitude},${customer.longitude}`)}`
       : ''),
-    housePhotoUrl: customer.housePhotoUrl || '',
+    housePhotoUrl: customer.housePhotoUrl || customer.memberHousePhotoUrl ? '/api/public/wifiku/house-photo' : '',
     status: customer.status || radiusUser.status || '',
     packageName: wifiKuPackageName(data, customer, radiusUser),
     activeDate: dateDisplayText(customer.activeDate || customer.installedAt || radiusUser.activeDate || radiusUser.createdAt || ''),
@@ -11297,6 +11321,7 @@ function publicGenieAcsSettings(settings = {}) {
     tokenConfigured: Boolean(settings?.genieAcs?.token || process.env.GENIEACS_TOKEN),
     wifiKu: {
       enabled: settings?.wifiKu?.enabled !== false,
+      speedtestEnabled: settings?.wifiKu?.speedtestEnabled === true,
       publicPath: settings?.wifiKu?.publicPath || '/wifiku',
       requireOtp: settings?.wifiKu?.requireOtp !== false,
       otpTtlMinutes: clampInteger(settings?.wifiKu?.otpTtlMinutes, 1, 30, 5),
@@ -11307,6 +11332,9 @@ function publicGenieAcsSettings(settings = {}) {
 
 function sanitizeWifiKuSettings(payload = {}, current = {}) {
   const next = { ...current };
+  if (Object.prototype.hasOwnProperty.call(payload, 'speedtestEnabled')) {
+    next.speedtestEnabled = payloadEnabled(payload.speedtestEnabled);
+  }
   if (Object.prototype.hasOwnProperty.call(payload, 'enabled')) {
     next.enabled = payloadEnabled(payload.enabled);
   }
@@ -11393,10 +11421,10 @@ function configureAppTimeZone(settings = {}) {
 }
 
 function sanitizeBillingSettings(payload = {}, current = {}) {
-  return {
+  const next = {
     ...current,
     postpaidDueDay: clampInteger(payload.postpaidDueDay ?? payload.defaultDueDay, 1, 28, current.postpaidDueDay || 10),
-    fixedInvoiceAdvanceDays: clampInteger(payload.fixedInvoiceAdvanceDays, 0, 31, current.fixedInvoiceAdvanceDays ?? 7),
+    fixedInvoiceAdvanceDays: clampInteger(payload.fixedInvoiceAdvanceDays, 0, 31, current.fixedInvoiceAdvanceDays ?? 0),
     suspendGraceDays: clampInteger(payload.suspendGraceDays, 0, 365, current.suspendGraceDays || 0),
     autoTerminateAfterDays: clampInteger(payload.autoTerminateAfterDays, 0, 3650, current.autoTerminateAfterDays || 0),
     notificationBeforeDueDays: clampInteger(payload.notificationBeforeDueDays, 0, 31, current.notificationBeforeDueDays || 0),
@@ -11407,14 +11435,20 @@ function sanitizeBillingSettings(payload = {}, current = {}) {
     autoSuspendTime: sanitizeTime(payload.autoSuspendTime, current.autoSuspendTime || '13:30'),
     invoiceNumberFormat: 'XXXXXX',
     invoiceBusinessCode: current.invoiceBusinessCode || 'ISP',
-    notifyInvoiceIssued: payload.notifyInvoiceIssued !== false,
-    notifyPaymentStatus: payload.notifyPaymentStatus !== false,
-    notifyMemberStatus: payload.notifyMemberStatus !== false,
-    mergeInvoice: payload.mergeInvoice === true,
+    notifyInvoiceIssued: Object.hasOwn(payload, 'notifyInvoiceIssued') ? payload.notifyInvoiceIssued !== false : current.notifyInvoiceIssued !== false,
+    notifyPaymentStatus: Object.hasOwn(payload, 'notifyPaymentStatus') ? payload.notifyPaymentStatus !== false : current.notifyPaymentStatus !== false,
+    notifyMemberStatus: Object.hasOwn(payload, 'notifyMemberStatus') ? payload.notifyMemberStatus !== false : current.notifyMemberStatus !== false,
+    mergeInvoice: Object.hasOwn(payload, 'mergeInvoice') ? payload.mergeInvoice === true : current.mergeInvoice === true,
     paymentPromiseEnabled: Object.hasOwn(payload, 'paymentPromiseEnabled') ? payload.paymentPromiseEnabled === true : current.paymentPromiseEnabled === true,
-    bhpUsoEnabled: payload.bhpUsoEnabled === true,
+    bhpUsoEnabled: Object.hasOwn(payload, 'bhpUsoEnabled') ? payload.bhpUsoEnabled === true : current.bhpUsoEnabled === true,
     bhpUsoRate: Math.max(0, Math.min(100, Number(payload.bhpUsoRate ?? current.bhpUsoRate ?? 1.25) || 0))
   };
+  // Saving an enabled schedule is the operator's approval to leave migration hold.
+  if (current.migrationHold === true && ['fixedInvoiceAdvanceDays', 'notificationBeforeDueDays', 'suspendGraceDays', 'autoTerminateAfterDays']
+    .some(field => Object.hasOwn(payload, field) && Number.isFinite(Number(payload[field])) && Number(payload[field]) > 0 && Number(next[field]) > 0)) {
+    next.migrationHold = false;
+  }
+  return next;
 }
 
 function sanitizeReceiptBusinessCode(value, fallback = 'ISP') {
@@ -11525,6 +11559,7 @@ function addDaysIso(dateIso = localTodayIso(), days = 0) {
 }
 
 function invoiceGenerationDue(settings = {}, period = currentPeriod(), today = localTodayIso()) {
+  if (Number(settings.fixedInvoiceAdvanceDays ?? 7) <= 0) return false;
   const dueDate = dueDateForPeriod(period, settings.postpaidDueDay || 10);
   const advanceDays = clampInteger(settings.fixedInvoiceAdvanceDays ?? 7, 0, 31, 7);
   const advanceStart = addDaysIso(dueDate, -advanceDays);
@@ -11532,6 +11567,7 @@ function invoiceGenerationDue(settings = {}, period = currentPeriod(), today = l
 }
 
 function customerInvoiceGenerationDue(settings = {}, customer = {}, period = currentPeriod(), today = localTodayIso()) {
+  if (Number(settings.fixedInvoiceAdvanceDays ?? 7) <= 0) return false;
   const proration = postpaidCycleProrationInfo({ billing: settings }, customer, period);
   if (proration && today < proration.startDate) return false;
   const dueDate = dueDateForPeriod(period, billingDueDayForCustomer({ billing: settings }, customer));
@@ -12283,7 +12319,8 @@ function standaloneBillingAutomation(data = {}, actor = { username: 'billing-aut
   const unpaidByCustomer = new Map();
   const paidCoverage = paidInvoiceCoverageByCustomer(data);
   const waAutomationEnabled = data.settings?.waGateway?.enabled === true;
-  const invoiceIssuedAutomationEnabled = waAutomationEnabled && settings.notifyInvoiceIssued !== false;
+  const invoiceIssuedAutomationEnabled = waAutomationEnabled && settings.notifyInvoiceIssued !== false
+    && Number(settings.fixedInvoiceAdvanceDays ?? 7) > 0;
   const notificationSendReady = billingAutomationTimeReady(settings, 'notificationSendTime', now, '08:00');
 
   for (const invoice of data.invoices || []) {
@@ -21254,6 +21291,11 @@ async function handleApi(req, res, url) {
     return;
   }
 
+  if (pathname.startsWith('/api/public/') && CSRF_UNSAFE_METHODS.has(method) && !portalPolicy.sameOriginWrite(req, requestOrigin(req))) {
+    sendJson(res, 403, { ok: false, error: 'Permintaan lintas situs ditolak' });
+    return;
+  }
+
   if (method === 'GET' && pathname === '/api/public/hotspot-voucher-online') {
     const data = await requestStore(req);
     sendJson(res, 200, publicHotspotVoucherStorefrontPayload(data, {
@@ -21588,6 +21630,7 @@ async function handleApi(req, res, url) {
       ok: true,
       settings: {
         enabled: settings.enabled,
+        speedtestEnabled: settings.speedtestEnabled,
         requireOtp: settings.requireOtp,
         publicPath: settings.publicPath,
         otpTtlMinutes: settings.otpTtlMinutes,
@@ -21641,7 +21684,7 @@ async function handleApi(req, res, url) {
   }
 
   if (method === 'POST' && pathname === '/api/public/wifiku/request-otp') {
-    const payload = await readBody(req);
+    const payload = await readBody(req, 16384);
     const data = await requestStore(req);
     const settings = wifiKuSettings(data);
     if (!settings.enabled) {
@@ -21655,6 +21698,7 @@ async function handleApi(req, res, url) {
     }
     const customer = findCustomerByPhone(data, phone);
     if (!settings.requireOtp) {
+      if (!wifiKuLoginAllowed(req, phone)) { sendJson(res, 429, { error: 'Terlalu banyak percobaan masuk. Coba lagi nanti.' }); return; }
       if (!customer) {
         sendJson(res, 404, { ok: false, error: 'Nomor WhatsApp belum terdaftar sebagai pelanggan' });
         return;
@@ -21745,7 +21789,7 @@ async function handleApi(req, res, url) {
   }
 
   if (method === 'POST' && pathname === '/api/public/wifiku/login') {
-    const payload = await readBody(req);
+    const payload = await readBody(req, 16384);
     const data = await requestStore(req);
     const settings = wifiKuSettings(data);
     if (!settings.enabled) {
@@ -21753,6 +21797,7 @@ async function handleApi(req, res, url) {
       return;
     }
     const phone = normalizeIndonesianPhone(payload.phone);
+    if (!wifiKuLoginAllowed(req, phone)) { sendJson(res, 429, { error: 'Terlalu banyak percobaan masuk. Coba lagi nanti.' }); return; }
     const customer = findCustomerByPhone(data, phone);
     if (!customer) {
       sendJson(res, 404, { ok: false, error: 'Nomor WhatsApp belum terdaftar sebagai pelanggan' });
@@ -21787,6 +21832,41 @@ async function handleApi(req, res, url) {
     return;
   }
 
+  if (method === 'POST' && pathname === '/api/public/wifiku/logout') {
+    revokeWifiKuSession(wifiKuTokenFromRequest(req));
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+  if (method === 'GET' && pathname === '/api/public/wifiku/speedtest') {
+    const context = await requireWifiKuSession(req, res);
+    if (!context) return;
+    if (!wifiKuSettings(context.data).speedtestEnabled) {
+      sendJson(res, 403, { error: 'Speedtest belum diaktifkan.', code: 'SPEEDTEST_DISABLED' });
+      return;
+    }
+    try {
+      const ticket = wifiKuSpeedtest.issue(context.customer.id);
+      res.setHeader('Set-Cookie', wifiKuSpeedtest.cookie(ticket, requestIsHttps(req)));
+      sendJson(res, 200, { ok: true, server: 'billing', businessName: context.data.settings?.businessName || 'Internet' });
+    } catch (error) {
+      if (error.retryAfter) res.setHeader('Retry-After', String(error.retryAfter));
+      sendJson(res, error.status || 503, { error: error.status ? error.message : 'Server uji belum tersedia.', ...(error.code === 'SPEEDTEST_DISABLED' ? { code: error.code } : {}), ...(error.retryAfter ? { retryAfter: error.retryAfter } : {}) });
+    }
+    return;
+  }
+  if (method === 'GET' && pathname === '/api/public/wifiku/house-photo') {
+    const context = await requireWifiKuSession(req, res);
+    if (!context) return;
+    try {
+      const url = sanitizeStoredImageUrl(context.customer.housePhotoUrl || context.customer.memberHousePhotoUrl || '', 'member-house');
+      if (!url) { notFound(res); return; }
+      const file = await fs.realpath(path.join(UPLOAD_ROOT, url.slice('/uploads/'.length)));
+      const root = await fs.realpath(path.join(UPLOAD_ROOT, 'member-house'));
+      if (!file.startsWith(root + path.sep)) { notFound(res); return; }
+      sendBinary(res, 200, await fs.readFile(file), MIME_TYPES[path.extname(file)] || 'application/octet-stream');
+    } catch { notFound(res); }
+    return;
+  }
   if (method === 'GET' && pathname === '/api/public/wifiku/me') {
     const authContext = await requireWifiKuSession(req, res);
     if (!authContext) return;
@@ -23159,7 +23239,7 @@ async function handleApi(req, res, url) {
     const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit') || 100) || 100));
     const refresh = url.searchParams.get('refresh') === '1';
     try {
-      const payload = await runtimeSearchCachedPayload(authContext, 'genieacs-recent-pending-v2', url, ['customers', 'radiusUsers', 'monitoringTargets'], async () => {
+      const payload = await runtimeSearchCachedPayload(authContext, 'genieacs-recent-pending-identity-v3', url, ['customers', 'radiusUsers', 'monitoringTargets'], async () => {
         const value = await genieAcs.recentPendingDevices(authContext.data.settings || {}, { hours, limit, refresh });
         if (!genieAcsNasScope(authContext.data, authContext.user)) return value;
         const rows = await enrichGenieAcsRowsWithLocalData(authContext.data, value.devices || []);
@@ -23191,7 +23271,7 @@ async function handleApi(req, res, url) {
     try {
       const responsePayload = await runtimeSearchCachedPayload(
         authContext,
-        'genieacs-devices-v2',
+        'genieacs-devices-identity-v3',
         url,
         ['customers', 'radiusUsers', 'monitoringTargets'],
         async () => {
@@ -23341,6 +23421,7 @@ async function handleApi(req, res, url) {
       if (previousWifiKuRequireOtp !== wifiKuSettings(data).requireOtp) {
         resetWifiKuOtpState();
       }
+      wifiKuSpeedtest.setEnabled(wifiKuSettings(data).enabled && wifiKuSettings(data).speedtestEnabled);
       sendJson(res, 200, {
         ok: true,
         settings: publicGenieAcsSettings(data.settings || {})
@@ -28306,6 +28387,9 @@ async function handleApi(req, res, url) {
     if (previousWifiKuRequireOtp !== wifiKuSettings(data).requireOtp) {
       resetWifiKuOtpState();
     }
+    if (payload.wifiKu && typeof payload.wifiKu === 'object') {
+      wifiKuSpeedtest.setEnabled(wifiKuSettings(data).enabled && wifiKuSettings(data).speedtestEnabled);
+    }
     sendJson(res, 200, { settings: publicAppSettings(data.settings) });
     return;
   }
@@ -28375,8 +28459,23 @@ async function serveStatic(req, res, url) {
       notFound(res);
       return;
     }
+    const data = await loadStore();
+    const publicLogo = portalPolicy.publicLogoUpload(data.settings || {}, pathname);
+    const user = publicLogo ? null : auth.requestUser(req, data);
+    if (!publicLogo && !portalPolicy.privateUploadAuthorized(data, user, pathname, auth, customer => {
+      if (!partnerScopedRowVisible(data, customer, user)) return false;
+      const ids = userLockedNasIds(user);
+      if (!ids.length || ids.includes('all')) return true;
+      const account = radiusUserForCustomer(data, customer) || {}, nas = radiusFindNas(data, account.nasId || customer.nasId || customer.nas || customer.site);
+      return Boolean(nas && resolveUserLockedNasList(data, user).some(row => row.id === nas.id));
+    })) {
+      notFound(res);
+      return;
+    }
     try {
-      const stat = await fs.stat(uploadPath);
+      const real = await fs.realpath(uploadPath), realRoot = await fs.realpath(UPLOAD_ROOT);
+      if (!real.startsWith(realRoot + path.sep)) { notFound(res); return; }
+      const stat = await fs.stat(real);
       if (!stat.isFile()) {
         notFound(res);
         return;
@@ -28390,16 +28489,16 @@ async function serveStatic(req, res, url) {
       if (req.headers['if-none-match'] === etag) {
         res.writeHead(304, {
           ETag: etag,
-          'Cache-Control': 'public, max-age=86400'
+          'Cache-Control': publicLogo ? 'public, max-age=86400' : 'private, no-store'
         });
         res.end();
         return;
       }
-      const body = await fs.readFile(uploadPath);
+      const body = await fs.readFile(real);
       res.writeHead(200, {
         'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
         'Content-Length': body.length,
-        'Cache-Control': 'public, max-age=86400',
+        'Cache-Control': publicLogo ? 'public, max-age=86400' : 'private, no-store',
         ETag: etag,
         'Last-Modified': stat.mtime.toUTCString()
       });
@@ -28535,6 +28634,7 @@ const server = http.createServer(async (req, res) => {
   try {
     applySecurityHeaders(req, res);
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    if (wifiKuSpeedtest.serve(req, res, url, { clientIp: requestClientIp(req), origin: requestOrigin(req) })) return;
     if (req.method === 'OPTIONS') {
       sendNoContent(res);
       return;
@@ -28572,6 +28672,8 @@ if (require.main === module) {
   const startMainServer = async () => {
     configureAppTimeZone((await loadStore()).settings || {});
     await ensureStartupData();
+    const portalSettings = wifiKuSettings(await loadStore());
+    wifiKuSpeedtest.setEnabled(portalSettings.enabled && portalSettings.speedtestEnabled);
     await runImageCleanup().catch((error) => console.error(`Pembersihan upload gagal: ${error.message || error}`));
     server.listen(PORT, HOST, () => {
       console.log(`FAKE.NET Billing berjalan di http://${HOST}:${PORT}`);
@@ -28738,6 +28840,9 @@ module.exports = {
     tripayCheckoutTtlMinutes,
     updateInvoiceManualDiscount,
     wifiKuSettings,
+    createWifiKuSession,
+    revokeWifiKuSession,
+    requireWifiKuSession,
     wifiKuOtpRateLimit,
     reusablePaymentCheckout,
     storePaymentCheckout,

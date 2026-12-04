@@ -147,6 +147,10 @@ public/tkt.js
 public/wifiku.css
 public/wifiku.html
 public/wifiku.js
+public/wifiku-theme.js
+public/wifiku-speedtest.js
+public/vendor/cloudflare-speedtest-1.17.0.js
+public/vendor/cloudflare-speedtest-LICENSE.txt
 scripts/store-migration-smoke.js
 src/auth.js
 src/bounded-json-cache.js
@@ -229,6 +233,7 @@ src/olt-zte-acs.js
 src/ont-radio-capability.js
 src/operations.js
 src/payment-promise.js
+src/public-portal-policy.js
 src/radboox.js
 src/radius-connector-service.js
 src/redis-cache.js
@@ -256,6 +261,7 @@ test/finance.test.js
 test/freeradius-coa.test.js
 test/freeradius-core.test.js
 test/frontend-bootstrap.test.js
+test/public-portal-security.test.js
 test/genieacs-bootstrap.test.js
 test/genieacs-ui-template.test.js
 test/genieacs-client-refresh.test.js
@@ -383,3 +389,6 @@ test/radius-router-identity.test.js
 test/radius-profile-usage.test.js
 src/olt-zte-new-management.js
 test/olt-zte-new-management.test.js
+test/wifiku-speedtest.test.js
+src/wifiku-speedtest.js
+test/wifiku-speedtest-server.test.js

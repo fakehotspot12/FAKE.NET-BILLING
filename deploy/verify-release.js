@@ -19,6 +19,15 @@ function releaseFiles(root) {
 
 async function verifyRelease(root, options = {}) {
   const files = releaseFiles(root);
+  const requiredPortalFiles = [
+    'src/public-portal-policy.js', 'src/wifiku-speedtest.js',
+    'public/wifiku-theme.js', 'public/wifiku-speedtest.js',
+    'public/vendor/cloudflare-speedtest-1.17.0.js', 'public/vendor/cloudflare-speedtest-LICENSE.txt'
+  ];
+  for (const file of requiredPortalFiles) assert(files.includes(file), 'Komponen portal wajib tidak masuk manifest: ' + file);
+  const virtualParameters = fs.readdirSync(path.join(root, 'deploy/genieacs/virtual-parameters')).filter(file => file.endsWith('.js'));
+  assert(virtualParameters.length >= 26, 'Paket Virtual Parameters tidak lengkap');
+  for (const file of virtualParameters) assert(files.includes('deploy/genieacs/virtual-parameters/' + file), 'Virtual Parameter tidak masuk manifest: ' + file);
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
   const lock = JSON.parse(fs.readFileSync(path.join(root, 'package-lock.json'), 'utf8'));
   assert.equal(lock.version, pkg.version, 'Versi lockfile berbeda');
@@ -34,7 +43,7 @@ async function verifyRelease(root, options = {}) {
       'olt-zte-registration', 'olt-events', 'olt-registration-scheduler', 'olt-zte-tr069', 'olt-acs-policy', 'olt-zte-acs', 'olt-onu-policy', 'olt-zte-settings', 'olt-zte-view', 'olt-zte-requests', 'olt-zte-recovery', 'olt-automation-profiles', 'olt-zte-catalogue', 'olt-zte-bridge', 'olt-zte-onu', 'ont-radio-capability', 'whatsapp-queue',
       'payment-promise', 'login-turnstile', 'olt-auto-identity', 'olt-device-removal', 'customer-device-removal', 'network-address',
       'olt-planned-reboot', 'olt-ticketing', 'olt-ticket-control', 'service-tickets', 'ticket-incidents', 'ticket-network', 'ticket-team', 'ticket-reference',
-      'ticket-recovery', 'ticket-templates', 'ticket-customer-notifications', 'wifiku-modem-status']) require(path.join(root, 'src', module));
+      'ticket-recovery', 'ticket-templates', 'ticket-customer-notifications', 'wifiku-modem-status', 'public-portal-policy', 'wifiku-speedtest']) require(path.join(root, 'src', module));
     await require(path.join(root, 'src/olt-vendors')).loadLibrary();
     const xterm = require.resolve('@xterm/xterm', { paths: [root] });
     fs.accessSync(path.join(path.dirname(xterm), '../css/xterm.css'));

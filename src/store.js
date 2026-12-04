@@ -121,6 +121,7 @@ function createDefaultStore() {
       },
       wifiKu: {
         enabled: true,
+        speedtestEnabled: false,
         publicPath: '/wifiku',
         requireOtp: false,
         otpTtlMinutes: 5,
@@ -147,7 +148,7 @@ function createDefaultStore() {
       },
       billing: {
         postpaidDueDay: 10,
-        fixedInvoiceAdvanceDays: 7,
+        fixedInvoiceAdvanceDays: 0,
         suspendGraceDays: 0,
         autoTerminateAfterDays: 0,
         notificationBeforeDueDays: 0,

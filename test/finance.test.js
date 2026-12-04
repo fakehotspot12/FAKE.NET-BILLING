@@ -2508,6 +2508,7 @@ test('standalone billing automation sends deferred invoice issued notification a
   data.settings.appMode = 'standalone';
   data.settings.billingSource = 'local';
   data.settings.waGateway.enabled = true;
+  data.settings.billing.fixedInvoiceAdvanceDays = 7;
   data.settings.billing.notificationBeforeDueDays = 0;
   data.settings.billing.notificationSendTime = '09:00';
   data.customers.push({
@@ -2781,7 +2782,7 @@ test('billing settings allow H-1 invoice generation and disabled reminders', () 
   assert.equal(serverInternals.invoiceGenerationDue(sanitized, '2026-08', '2026-08-08'), false);
   assert.equal(serverInternals.invoiceGenerationDue(sanitized, '2026-08', '2026-08-09'), true);
   assert.equal(serverInternals.invoiceGenerationDue({ ...sanitized, fixedInvoiceAdvanceDays: 0 }, '2026-08', '2026-08-09'), false);
-  assert.equal(serverInternals.invoiceGenerationDue({ ...sanitized, fixedInvoiceAdvanceDays: 0 }, '2026-08', '2026-08-10'), true);
+  assert.equal(serverInternals.invoiceGenerationDue({ ...sanitized, fixedInvoiceAdvanceDays: 0 }, '2026-08', '2026-08-10'), false);
 
   const data = createDefaultStore();
   data.settings.appMode = 'standalone';

@@ -51,3 +51,17 @@ test('slow preview and link reads cannot open a popup after navigating away',asy
 test('disabled action tooltip still names its function',()=>{
  const f=fixture(),html=f.ui.button('delete-onu','x','Hapus ONU dari OLT','delete','o1',true);assert.match(html,/title="Hapus ONU dari OLT - Belum tersedia/);assert.match(html,/disabled/);
 });
+test('batch action icons only appear for a selection and retain capability checks',()=>{
+ const Batch=require('../public/olt-batch'),selection=new Batch.Selection(),bar={hidden:false,innerHTML:'',querySelectorAll:()=>[]},control={addEventListener(){}},elements={oltBatchBar:bar,oltBatchPage:control,oltBatchClear:control};
+ const device={id:'unit',enabled:true,onuRebootAvailable:true,onuDeleteAvailable:true},row={id:'1/1/1:1',oltId:'unit',serialNumber:'HWTCAABBCCDD',status:'online'};
+ const sandbox={window:{FakenetOltBatch:Batch},document:{getElementById:id=>elements[id]},setTimeout,clearTimeout,URLSearchParams,Date,Intl};
+ vm.runInNewContext(source.replace('window.FakenetOltUI={render};','window.FakenetOltUI={batchBar,setup:(devices,selection,can)=>{context={can,escapeHtml:String};payload={devices};batchSelection=selection;}};'),sandbox);
+ const ui=sandbox.window.FakenetOltUI;ui.setup([device],selection,()=>true);ui.batchBar([row]);
+ assert.equal(bar.hidden,false);assert.match(bar.innerHTML,/aria-label="Aksi ONU terpilih" hidden/);
+ selection.set(row,true,device,()=>true);ui.batchBar([row]);assert.doesNotMatch(bar.innerHTML,/aria-label="Aksi ONU terpilih" hidden/);
+ assert.match(bar.innerHTML,/>1 dipilih</);assert.match(bar.innerHTML,/data-batch-action="reboot"[^>]*aria-label="Reboot ONU terpilih" >/);
+ assert.match(bar.innerHTML,/data-batch-action="delete"[^>]*disabled/);assert.doesNotMatch(bar.innerHTML,/>Reboot<|>Hapus</);
+ selection.clear();ui.batchBar([row]);assert.match(bar.innerHTML,/aria-label="Aksi ONU terpilih" hidden/);
+ ui.batchBar([]);assert.equal(bar.hidden,true);
+ ui.setup([device],selection,()=>false);ui.batchBar([row]);assert.equal(bar.hidden,true);
+});

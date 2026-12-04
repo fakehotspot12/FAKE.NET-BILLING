@@ -3,6 +3,7 @@ const fs = require('node:fs'), path = require('node:path');
 const test = require('node:test'), assert = require('node:assert/strict');
 const genie = require('../src/genieacs');
 const root = path.join(__dirname, '..');
+const networkIdentity = require('../src/network-identity');
 const source = name => fs.readFileSync(path.join(root, 'deploy/genieacs/virtual-parameters', `${name}.js`), 'utf8');
 const serialSource = source('getSerialNumber'), ipSource = source('IPTR069');
 function evaluate(script, values) {
@@ -39,6 +40,59 @@ function makeDevice(values, serial) {
   }
   return doc;
 }
+test('native PPP identity replaces a stale virtual account without changing any CPE parameter', () => {
+  const base = 'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.2.WANPPPConnection.1';
+  const raw = makeDevice({ 'VirtualParameters.pppoeUsername':'old-account', 'VirtualParameters.pppoe':'old-account', [`${base}.Username`]:'current-account', [`${base}.ConnectionStatus`]:'Connected', [`${base}.ExternalIPAddress`]:'192.0.2.17' }, 'HWTC11223344');
+  const before=JSON.stringify(raw), row=genie.normalizeDevice(raw), directory=networkIdentity.directory({customers:[{id:'old',username:'old-account'},{id:'current',username:'current-account'}],radiusUsers:[{id:'r-old',customerId:'old',username:'old-account'},{id:'r-current',customerId:'current',username:'current-account'}]});
+  assert.equal(row.username,'current-account');assert.equal(row.usernameParameter,base+'.Username');assert.equal(row.ipAddress,'192.0.2.17');assert.equal(directory.customerForAcs(row).id,'current');assert.equal(JSON.stringify(raw),before);
+});
+test('one connected native PPP WAN wins; competing connected accounts remain unlinked',()=>{
+  const first='InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1',second='InternetGatewayDevice.WANDevice.1.WANConnectionDevice.2.WANPPPConnection.1';
+  for(const secondStatus of['Connected','Up']){
+    const raw=makeDevice({'VirtualParameters.pppoeUsername':'old', [`${first}.Username`]:'old',[`${first}.ConnectionStatus`]:'Disconnected',[`${second}.Username`]:'new',[`${second}.ConnectionStatus`]:secondStatus},'HWTC11223344');
+    assert.equal(genie.normalizeDevice(raw).username,'new');raw.InternetGatewayDevice.WANDevice[1].WANConnectionDevice[1].WANPPPConnection[1].ConnectionStatus._value='Connected';assert.equal(genie.normalizeDevice(raw).username,'');assert.equal(genie.normalizeDevice(raw).usernameAmbiguous,true);
+  }
+});
+test('all four native PPP slots are included in every identity view and search',()=>{
+  for(const connection of[1,2,3,4])for(const index of[1,2,3,4]){
+    const path=`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${connection}.WANPPPConnection.${index}.Username`;
+    for(const projection of[genie._internal.deviceListProjection(),genie._internal.deviceSummaryProjection(),genie._internal.recentPendingProjection()])assert(projection.split(',').includes(path));
+    assert(genie._internal.searchQuery('new-user').$or.some(row=>row[path+'._value']));
+    const raw=makeDevice({'VirtualParameters.pppoeUsername':'old', 'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.Username':'old',[path]:'new',[path.replace(/Username$/,'ConnectionStatus')]:'Connected'},'');assert.equal(genie.normalizeDevice(raw).username,'new');
+  }
+});
+test('deleted, bridged and disabled WAN identity cannot resurrect a stale virtual account',()=>{
+  const base='InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1';
+  for(const values of[{[`${base}.Username`]:''},{[`${base}.Username`]:'bridge-account',[`${base}.ConnectionType`]:'PPPoE_Bridged'}])assert.equal(genie.normalizeDevice(makeDevice({'VirtualParameters.pppoeUsername':'old',...values},'')).username,'');
+  const raw=makeDevice({[`${base}.Username`]:'disabled',[`${base}.Enable`]:false,'InternetGatewayDevice.WANDevice.1.WANConnectionDevice.2.WANPPPConnection.1.Username':'enabled'},'');assert.equal(genie.normalizeDevice(raw).username,'enabled');
+});
+test('metadata-only native usernames preserve virtual-only legacy compatibility',()=>{
+  const raw=makeDevice({'VirtualParameters.pppoeUsername':'legacy'},'');raw.InternetGatewayDevice={WANDevice:{1:{WANConnectionDevice:{1:{WANPPPConnection:{1:{Username:{_writable:true}}}}}}}};
+  assert.equal(genie.normalizeDevice(raw).username,'legacy');
+});
+test('native username discovery works on nondefault vendor instances and keeps legitimate status-like names',()=>{
+  for(const path of['InternetGatewayDevice.WANDevice.2.WANConnectionDevice.7.WANPPPConnection.3.Username','Device.PPP.Interface.7.Username']){
+    const raw=makeDevice({'VirtualParameters.pppoeUsername':'old',[path]:'online '},'');assert.equal(genie.normalizeDevice(raw).username,'online');assert.equal(genie.normalizeDevice(raw).usernameParameter,path);
+  }
+});
+test('flat projected native fields cannot be replaced by a derived name',()=>{
+  const path='InternetGatewayDevice.WANDevice.1.WANConnectionDevice.2.WANPPPConnection.1.Username';
+  const row=genie.normalizeDevice({[path]:{_value:'native'},VirtualParameters:{pppoeUsername:{_value:'stale'}}});assert.equal(row.username,'native');assert.equal(row.usernameParameter,path);
+});
+test('list, summary and pending projections include native PPP selection evidence, never passwords',()=>{
+  for(const projection of[genie._internal.deviceListProjection(),genie._internal.deviceSummaryProjection(),genie._internal.recentPendingProjection()]){
+    const base='InternetGatewayDevice.WANDevice.1.WANConnectionDevice.2.WANPPPConnection.1';for(const key of['Username','ConnectionStatus','Enable','ConnectionType'])assert(projection.split(',').includes(base+'.'+key));assert(!/Password|Passphrase/.test(projection));
+  }
+});
+test('a future or invalid last inform cannot manufacture an online modem',()=>{
+  for(const at of['invalid','2099-01-01T00:00:00Z',new Date(Date.now()-901000).toISOString()])assert.equal(genie.normalizeDevice({_lastInform:at}).online,false);
+  assert.equal(genie.normalizeDevice({_lastInform:new Date().toISOString()}).online,true);
+});
+test('stale derived names cannot authorize account-specific lookup or modem removal',async t=>{
+  const settings={enabled:true,baseUrl:'http://192.0.2.184:7557'},raw=makeDevice({'VirtualParameters.pppoeUsername':'old','InternetGatewayDevice.WANDevice.1.WANConnectionDevice.2.WANPPPConnection.1.Username':'new'},'HWTC11223344');let reads=0;
+  t.mock.method(global,'fetch',async(url,options)=>{reads++;assert.equal(options.method,'GET');return Response.json([raw]);});
+  await assert.rejects(genie.removalDevicesForAccount(settings,'old'),/tepat/);const found=await genie.findBestDevice(settings,['old'],{username:'old',strictIdentity:true,compact:true});assert.equal(found,null);assert(reads>0);
+});
 function bootstrapFunction(name, argument) {
   const key = { serialText: 'getSerialNumber', managementIp: 'IPTR069' }[name];
   assert(key, 'Select a bundled identity reader');

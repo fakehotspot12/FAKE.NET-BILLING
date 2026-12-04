@@ -86,8 +86,8 @@
     setText('heroTitle', 'Akses internet sementara ditangguhkan');
     setText('heroMessage', 'Layanan Anda belum aktif karena tagihan belum tercatat lunas atau akun sedang dalam masa isolir. Silakan lakukan pembayaran atau hubungi admin layanan.');
     setText('amountLabel', 'Total Tagihan');
-    setText('footerLineOne', 'Pembayaran otomatis akan diproses oleh sistem billing.');
-    setText('footerLineTwo', 'Jika sudah membayar, tunggu beberapa menit lalu restart modem.');
+    setText('footerLineOne', 'Status layanan diperbarui setelah pembayaran terkonfirmasi.');
+    setText('footerLineTwo', 'Jika akses belum kembali, hubungi admin.');
     const amountRow = byId('amountRow');
     if (amountRow) amountRow.hidden = false;
     showNotice('');
@@ -188,31 +188,23 @@
   }
 
   async function init() {
-    try {
-      applySubwebLinks(await api('/api/public/subweb-config'));
-    } catch {
-      applySubwebLinks({});
-    }
-
-    try {
-      applyBranding(await api('/api/branding'));
-    } catch {
-      applyBranding({});
-    }
-
-    try {
-      adminContact = await api('/api/public/wa-admin-contact');
-    } catch (error) {
-      adminContact = { available: false, error: error.message || 'Nomor admin belum terbaca' };
-    }
+    let currentInvoice = {};
+    const links = api('/api/public/subweb-config').then(applySubwebLinks).catch(() => applySubwebLinks({}));
+    const branding = api('/api/branding').then(applyBranding).catch(() => applyBranding({}));
+    const contact = api('/api/public/wa-admin-contact').then(value => { adminContact = value; updateAdminLink(currentInvoice); }).catch(() => { adminContact = { available: false }; updateAdminLink(currentInvoice); });
+    const invoice = (contextToken
+      ? api('/api/public/isolir/current-invoice?context=' + encodeURIComponent(contextToken))
+      : invoiceRef
+        ? api(`/api/public/payment-gateway/invoices/${encodeURIComponent(invoiceRef)}`)
+        : api('/api/public/isolir/current-invoice')).then(payload => ({ payload }), error => ({ error }));
+    await links;
     updateAdminLink({});
 
     try {
-      const payload = contextToken
-        ? await api('/api/public/isolir/current-invoice?context=' + encodeURIComponent(contextToken))
-        : invoiceRef
-          ? await api(`/api/public/payment-gateway/invoices/${encodeURIComponent(invoiceRef)}`)
-          : await api('/api/public/isolir/current-invoice');
+      const result = await invoice;
+      if (result.error) throw result.error;
+      const payload = result.payload;
+      currentInvoice = payload.invoice || {};
       renderInvoice(payload);
       if (params.get('secure') === '1' && window.location.protocol === 'http:' && payload.securePageUrl) {
         const target = new URL(payload.securePageUrl);
@@ -224,6 +216,7 @@
       }
       showNotice(error.message || 'Invoice belum bisa dibaca. Hubungi admin layanan.');
     }
+    await Promise.all([branding, contact]);
   }
 
   document.addEventListener('DOMContentLoaded', init);

@@ -15,8 +15,71 @@ const state = {
   activePanel: WIFIKU_PANELS.has(localStorage.getItem(PANEL_KEY)) ? localStorage.getItem(PANEL_KEY) : 'home',
   clientPage: 1
 };
+let housePhotoKey = '', housePhotoObjectUrl = '';
+function clearHousePhoto() {
+  housePhotoKey = '';
+  if (housePhotoObjectUrl) URL.revokeObjectURL(housePhotoObjectUrl);
+  housePhotoObjectUrl = '';
+  const image = byId('customerHousePhoto');
+  if (image) { image.removeAttribute('src'); image.hidden = true; }
+}
+async function loadHousePhoto(customer) {
+  if (!customer.housePhotoUrl) { clearHousePhoto(); return; }
+  const token = state.token, key = token + ':' + customer.id + ':' + customer.housePhotoUrl;
+  if (housePhotoKey === key) return;
+  clearHousePhoto(); housePhotoKey = key;
+  try {
+    const response = await fetch('/api/public/wifiku/house-photo', { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store' });
+    if (!response.ok) throw Error('Foto rumah belum tersedia');
+    const blob = await response.blob();
+    if (state.token !== token || housePhotoKey !== key) return;
+    housePhotoObjectUrl = URL.createObjectURL(blob);
+    const image = byId('customerHousePhoto'); image.src = housePhotoObjectUrl; image.hidden = false;
+  } catch { if (housePhotoKey === key) housePhotoKey = ''; }
+}
 
 const byId = (id) => document.getElementById(id);
+let wifiSection = 'settings', speedtestController = null, speedtestLoading = null;
+function stopSpeedtest() { speedtestController?.stop(); }
+async function setWifiSection(section = 'settings') {
+  wifiSection = section === 'speed' && state.settings.speedtestEnabled === true ? 'speed' : 'settings';
+  for (const button of document.querySelectorAll('[data-wifi-section]')) {
+    const selected = button.dataset.wifiSection === wifiSection;
+    button.setAttribute('aria-selected', String(selected)); button.tabIndex = selected ? 0 : -1;
+  }
+  byId('wifiSettingsPanel').hidden = wifiSection !== 'settings';
+  byId('wifiSpeedPanel').hidden = wifiSection !== 'speed';
+  if (wifiSection !== 'speed') { stopSpeedtest(); return; }
+  if (!state.token) return;
+  const token = state.token;
+  try {
+    if (!window.FakenetWifiSpeedtest) {
+      if (!speedtestLoading) speedtestLoading = new Promise((resolve, reject) => {
+        const script = document.createElement('script'); script.src = '/wifiku-speedtest.js?ui=speedtest-setting-20261204';
+        script.onload = () => window.FakenetWifiSpeedtest ? resolve() : reject(Error('Tes kecepatan belum tersedia.'));
+        script.onerror = () => { script.remove(); reject(Error('Tes kecepatan belum dapat dimuat.')); };
+        document.head.appendChild(script);
+      }).catch(error => { speedtestLoading = null; throw error; });
+      await speedtestLoading;
+    }
+    if (state.token !== token || wifiSection !== 'speed' || state.activePanel !== 'wifi') return;
+    speedtestController ||= window.FakenetWifiSpeedtest.mount({
+      root: byId('wifiSpeedPanel'), authorize: (options) => api('/api/public/wifiku/speedtest', options),
+      identity: () => String(state.portal?.customer?.id || ''),
+      business: () => state.settings.businessName || 'Internet',
+      active: () => Boolean(state.token) && state.settings.speedtestEnabled === true && !byId('portalView').hidden && state.activePanel === 'wifi' && wifiSection === 'speed'
+    });
+    speedtestController.show();
+  } catch (error) { if (state.token === token && wifiSection === 'speed') byId('wifiSpeedStatus').textContent = error.message; }
+}
+document.querySelectorAll('[data-wifi-section]').forEach(button => {
+  button.addEventListener('click', () => setWifiSection(button.dataset.wifiSection));
+  button.addEventListener('keydown', event => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault(); const next = event.key === 'Home' ? 'settings' : event.key === 'End' ? 'speed' : wifiSection === 'speed' ? 'settings' : 'speed';
+    void setWifiSection(next); document.querySelector(`[data-wifi-section="${next}"]`).focus();
+  });
+});
 
 function escapeHtml(value = '') {
   return String(value ?? '').replace(/[&<>"']/g, (char) => ({
@@ -48,8 +111,17 @@ function toast(message) {
 }
 
 async function api(path, options = {}) {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (options.signal?.aborted) controller.abort();
+  else options.signal?.addEventListener('abort', cancel, { once: true });
+  const modemRequest = /^\/api\/public\/wifiku\/(?:wifi(?:-options|-password|-ssid)?|clients|reboot)(?:\?|$)/.test(path);
+  const timer = setTimeout(() => controller.abort(), modemRequest ? 60000 : 15000);
+  try {
   const response = await fetch(path, {
+    cache: 'no-store',
     ...options,
+    signal: controller.signal,
     headers: {
       'Content-Type': 'application/json',
       ...(state.token ? { Authorization: `Bearer ${state.token}` } : {}),
@@ -58,9 +130,10 @@ async function api(path, options = {}) {
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const error=new Error(payload.error || 'Request gagal');error.status=response.status;throw error;
+    const error=new Error(payload.error || 'Request gagal');error.status=response.status;error.retryAfter=Number(response.headers.get('retry-after')||payload.retryAfter)||0;throw error;
   }
   return payload;
+  } finally { clearTimeout(timer); options.signal?.removeEventListener('abort', cancel); }
 }
 
 function setLoading(form, loading) {
@@ -183,7 +256,9 @@ byId('supportBody').addEventListener('click',event=>{
 });
 
 function showLogin() {
+  stopSpeedtest(); speedtestController?.reset();
   closeSupport();byId('supportButton').hidden=true;
+  document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
   byId('loginView').hidden = false;
   byId('portalView').hidden = true;
   byId('accountMenuWrap').hidden = true;
@@ -207,6 +282,8 @@ function showPortal() {
 function setWifikuPanel(panel = 'home', options = {}) {
   const nextPanel = WIFIKU_PANELS.has(panel) ? panel : 'home';
   state.activePanel = nextPanel;
+  if (nextPanel !== 'wifi') stopSpeedtest();
+  else void setWifiSection(wifiSection);
   if (options.persist !== false) {
     try {
       localStorage.setItem(PANEL_KEY, nextPanel);
@@ -485,6 +562,7 @@ function usageDailyBarChart(rows = []) {
 }
 
 async function openClientDialog(options = {}) {
+  const token = state.token;
   let device = state.clientDevice || state.portal?.device || {};
   const dialog = byId('clientDialog');
   const body = byId('clientDialogBody');
@@ -495,6 +573,7 @@ async function openClientDialog(options = {}) {
     body.innerHTML = '<p class="empty-detail">Memperbarui daftar client dari modem...</p>';
     try {
       const payload = await api('/api/public/wifiku/clients?refresh=1');
+      if (state.token !== token) return;
       if (payload.device) {
         state.clientDevice = payload.device;
         device = payload.device;
@@ -719,7 +798,6 @@ function renderPortal(payload) {
   const locationContent = byId('customerLocationContent');
   const locationMap = byId('customerLocationMap');
   const locationLink = byId('customerLocationLink');
-  const housePhoto = byId('customerHousePhoto');
   const missing = [];
   if (!hasLocation) missing.push('lokasi peta');
   if (!hasHousePhoto) missing.push('foto rumah');
@@ -738,8 +816,8 @@ function renderPortal(payload) {
     locationMap.hidden = true;
     locationLink.hidden = true;
   }
-  housePhoto.hidden = !hasHousePhoto;
-  if (hasHousePhoto) housePhoto.src = customer.housePhotoUrl;
+  if (!hasHousePhoto) clearHousePhoto();
+  else if (byId('accountDialog').open) void loadHousePhoto(customer);
   setText('usageTotal', usage.totalUsageText || '0 B');
   setText('usageDetail', `U ${usage.upload || '0 B'} / D ${usage.download || '0 B'}`);
   setText('rxPower', device.rxPowerText || '-');
@@ -797,11 +875,18 @@ function openAccountDialog() {
   form.email.value = customer.email || '';
   form.address.value = customer.address || '';
   dialog.showModal();
+  void loadHousePhoto(customer);
 }
 
 async function loadSettings() {
   const payload = await api('/api/public/wifiku/settings');
   state.settings = payload.settings || {};
+  byId('wifiSpeedTab').hidden = state.settings.speedtestEnabled !== true;
+  byId('wifiSpeedTab').parentElement.classList.toggle('is-single', state.settings.speedtestEnabled !== true);
+  if (state.settings.speedtestEnabled !== true) await setWifiSection('settings');
+  byId('wifiSpeedBusiness').textContent = state.settings.businessName || 'Internet';
+  byId('wifiSpeedOriginName').textContent = state.settings.businessName || 'Internet';
+  byId('wifiSpeedBillingServerName').textContent = state.settings.businessName || 'Server Billing';
   byId('brandName').textContent = state.settings.businessName || 'WifiKu';
   byId('brandLogo').src = state.settings.logoUrl || '/fakenet-logo.png';
   document.title = `${state.settings.businessName || 'WifiKu'} - WifiKu`;
@@ -815,13 +900,18 @@ async function loadSettings() {
 
 async function loadMe() {
   if (!state.token) return false;
+  const token = state.token;
   try {
     const period = byId('periodInput').value || todayPeriod();
     const payload = await api(`/api/public/wifiku/me?period=${encodeURIComponent(period)}`);
+    if (state.token !== token) return false;
     renderPortal(payload);
     return true;
-  } catch {
+  } catch (error) {
+    if (state.token !== token) return false;
+    if (![401, 403].includes(error.status)) return false;
     state.token = '';
+    state.portal = null; state.clientDevice = null; clearHousePhoto();
     localStorage.removeItem(TOKEN_KEY);
     showLogin();
     return false;
@@ -931,10 +1021,17 @@ byId('accountButton').addEventListener('click', () => {
 });
 
 function logoutWifiku() {
+  const token = state.token;
   state.token = '';
+  state.portal = null; state.clientDevice = null; state.challengeId = '';
+  clearHousePhoto();
   localStorage.removeItem(TOKEN_KEY);
   showLogin();
+  if (token) return fetch('/api/public/wifiku/logout', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: '{}', cache: 'no-store', keepalive: true }).catch(() => null);
 }
+window.addEventListener('storage', event => {
+  if (event.key === TOKEN_KEY && !event.newValue && state.token) logoutWifiku();
+});
 
 byId('logoutButton').addEventListener('click', () => {
   byId('accountMenu').hidden = true;
@@ -1016,6 +1113,7 @@ function openAction(title, body, handler) {
 document.querySelectorAll('[data-ssid-band]').forEach((button) => {
   button.addEventListener('click', async () => {
     const band = button.dataset.ssidBand;
+    const token = state.token;
     const device = state.portal?.device || {};
     if (!device.id) {
       toast('SSID belum ditemukan di GenieACS');
@@ -1025,6 +1123,7 @@ document.querySelectorAll('[data-ssid-band]').forEach((button) => {
     try {
       toast('Membaca pengaturan WiFi ONT...');
       const wifiPayload = await api('/api/public/wifiku/wifi-options?refresh=1');
+      if (state.token !== token) return;
       const credentialDevice = {
         ...device,
         wifiNetworks: Array.isArray(wifiPayload.networks) ? wifiPayload.networks : []

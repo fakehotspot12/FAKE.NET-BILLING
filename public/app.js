@@ -18492,6 +18492,13 @@ async function openGenieAcsSettingsModal() {
       <span>Sub URL WifiKu</span>
       <input name="wifiKuPublicPath" value="${escapeHtml(wifiKu.publicPath || '/wifiku')}" placeholder="/wifiku">
     </label>
+    <label class="field">
+      <span>Speedtest WiFiKu</span>
+      <label class="check-row">
+        <input name="wifiKuSpeedtestEnabled" type="checkbox" value="true" ${wifiKu.speedtestEnabled === true ? 'checked' : ''}>
+        <span>Aktifkan Speedtest</span>
+      </label>
+    </label>
     <div class="modal-actions field full">
       <button class="button" type="submit">Simpan</button>
     </div>
@@ -18506,6 +18513,7 @@ async function openGenieAcsSettingsModal() {
         connectionRequest: true,
         wifiKu: {
           enabled: formPayload.wifiKuEnabled === true,
+          speedtestEnabled: formPayload.wifiKuSpeedtestEnabled === true,
           requireOtp: formPayload.wifiKuRequireOtp === true,
           publicPath: formPayload.wifiKuPublicPath
         }
@@ -24380,7 +24388,7 @@ async function renderBillingSettings() {
           </label>
           <label class="field">
             <span>Generate invoice sebelum tempo</span>
-            <input name="fixedInvoiceAdvanceDays" type="number" min="0" max="31" step="1" value="${escapeHtml(settings.fixedInvoiceAdvanceDays ?? 7)}">
+            <input name="fixedInvoiceAdvanceDays" type="number" min="0" max="31" step="1" value="${escapeHtml(settings.fixedInvoiceAdvanceDays ?? 0)}">
           </label>
           <label class="field">
             <span>Grace suspend setelah tempo</span>
@@ -26863,7 +26871,7 @@ async function renderMonitoringOlt(mode = 'olt') {
   const currentView=mode==='tickets'?'monitoringTickets':'monitoringOlt';
   if (!window.FakenetOltUI || !window.FakenetOltBatch || !window.FakenetTicketContext || !window.FakenetOltRegistration || !window.FakenetOltCatalogue || !window.FakenetOltBridge || !window.FakenetOltBandwidth || !window.FakenetOltSettings || !window.FakenetOltOnuSettings) {
     if (!oltUiLoadPromise) oltUiLoadPromise = (async () => {
-      const version = 'olt-one-management-check-20261203';
+      const version = 'wifiku-speedtest-setting-20261204';
       for (const path of ['/olt.css', '/ticket-context.css']) {
         const href = path + '?ui=' + version;
         if (document.querySelector(`link[href="${href}"]`)) continue;

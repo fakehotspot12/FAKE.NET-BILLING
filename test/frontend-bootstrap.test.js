@@ -14,6 +14,46 @@ function sourceFile(...segments) {
   if (['install.sh', 'deploy/bin/fakenet-billing-update'].includes(file)) return require('./helpers/install-payload').payloadSource(file);
   return fs.readFileSync(path.join(__dirname, '..', ...segments), 'utf8');
 }
+test('public subweb previews follow logo changes and read branding once per page', async t => {
+  const http = require('node:http'), crypto = require('node:crypto');
+  let calls = 0, branding = { businessName: 'Example & Partners', appSubtitle: 'Internet', logoUrl: '/uploads/profile/first.webp' };
+  const backend = http.createServer((req, res) => {
+    calls++;
+    assert.equal(req.url, '/api/branding');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ branding }));
+  });
+  await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
+  const previous = { base: process.env.BILLING_BASE_URL, kind: process.env.SUBWEB_KIND };
+  process.env.BILLING_BASE_URL = `http://127.0.0.1:${backend.address().port}`;
+  process.env.SUBWEB_KIND = 'all';
+  const { server } = require('../src/subweb-server').__test;
+  t.after(async () => {
+    for (const [key, value] of [['BILLING_BASE_URL', previous.base], ['SUBWEB_KIND', previous.kind]]) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    server.closeAllConnections(); backend.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await new Promise(resolve => backend.close(resolve));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  for (const page of ['/wifiku', '/isolir', '/voucher']) {
+    const before = calls;
+    const response = await fetch(base + page, { headers: { 'X-Forwarded-Host': 'portal.example.test', 'X-Forwarded-Proto': 'https' } });
+    const html = await response.text(), revision = crypto.createHash('sha1').update(branding.logoUrl).digest('hex').slice(0, 16);
+    assert.equal(response.status, 200);
+    assert.equal(calls - before, 1);
+    assert(html.includes('<meta property="og:title" content="Example &amp; Partners">'));
+    assert(html.includes(`content="https://portal.example.test/branding-preview.png?v=${revision}"`));
+    assert(!html.includes('__FAKENET_META_'));
+  }
+  branding = { ...branding, businessName: 'Replacement Company', logoUrl: '/uploads/profile/second.webp' };
+  const html = await (await fetch(base + '/wifiku')).text();
+  assert(html.includes('Replacement Company'));
+  assert(html.includes(crypto.createHash('sha1').update(branding.logoUrl).digest('hex').slice(0, 16)));
+  assert(!html.includes(crypto.createHash('sha1').update('/uploads/profile/first.webp').digest('hex').slice(0, 16)));
+});
 test('API timeouts remain active together with page cancellation and never replay an aborted request',async()=>{
  const vm=require('node:vm'),source=publicSource('app.js'),body=source.slice(source.indexOf('async function api(path,'),source.indexOf('\nasync function downloadFile('));
  for(const mode of['timeout','page','external','success']){
