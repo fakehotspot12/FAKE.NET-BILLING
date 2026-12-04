@@ -51,6 +51,7 @@ deploy/hotspot-login/login-example.html
 deploy/hotspot-login/voucher-scanner-walled-garden.rsc
 deploy/lib/installer-common.sh
 deploy/queue-guard.js
+deploy/radius-sql-identity.js
 deploy/release-files.list
 deploy/runtime-health.js
 deploy/sql/freeradius-postgresql.sql
@@ -272,6 +273,7 @@ test/helpers/olt-native-fixture.js
 test/helpers/olt-pon-fixture.js
 test/helpers/olt-registration-fixture.js
 test/installer.test.js
+test/radius-sql-identity.test.js
 test/integration/genieacs-bootstrap.cjs
 test/isolir-payment.test.js
 test/ktp-ocr.test.js

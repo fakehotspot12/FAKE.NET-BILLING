@@ -4,6 +4,13 @@ Billing standalone ISP/RT-RW Net berbasis Node.js untuk operasional pelanggan PP
 
 Data runtime tidak disertakan ke repository. Folder `data/` diabaikan oleh Git kecuali `.gitkeep`, sehingga data dev/produksi tidak ikut terupload.
 
+Pencarian username FreeRADIUS PostgreSQL mempertahankan identitas persis, termasuk
+tanda petik, huruf besar/kecil, spasi dan karakter `=`. Installer/updater memasang
+query grup dengan parameter heksadesimal dan escaping native, tanpa mengganti
+password, mengaktifkan akun nonaktif atau memindahkan konfigurasi antar instalasi.
+Konfigurasi divalidasi sebelum FreeRADIUS dimuat ulang. Query kustom yang tidak
+dikenali ditahan untuk pemeriksaan; sesi pelanggan tidak dikick oleh patch ini.
+
 ## Quick Install
 
 Gunakan VM/VPS baru **Ubuntu 24.04 LTS atau Debian 12**, berbasis systemd. Hanya dua versi OS tersebut yang didukung untuk install, repair dan update. Jalankan semua perintah sebagai `root`.

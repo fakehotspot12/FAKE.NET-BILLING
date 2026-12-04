@@ -13,6 +13,7 @@ Semua perubahan penting FAKE.NET Billing dicatat di file ini.
 
 ### Fixed
 
+- Memperbaiki pencarian identitas dan profil FreeRADIUS PostgreSQL untuk username bertanda petik, karakter khusus, huruf besar/kecil dan spasi. Installer/updater memvalidasi konfigurasi, menyiapkan rollback privat, serta tidak mengubah username, password, profil, NAS atau data pembayaran. Termasuk patch lanjutan pada versi yang sama.
 - Mempertahankan nama ONU yang sudah terverifikasi saat metadata SNMP tidak tersedia, tanpa meminjam nama dari identitas/posisi lain atau menyegarkan umur data redaman.
 - Memisahkan alamat WAN manajemen dari PPPoE, melengkapi tabel WAN generik pada paket UI ACS, dan mempertahankan parameter vendor serta definisi kustom saat instalasi/pembaruan.
 - Memperbaiki hitungan pemakaian profil tertaut dan dukungan identitas router persis pada migrasi yang secara khusus mengaktifkannya. Penahanan tagihan/pembayaran migrasi mengikuti pengaturan tiap instalasi, tidak diaktifkan otomatis pada server lain.

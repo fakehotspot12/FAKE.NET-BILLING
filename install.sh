@@ -1137,8 +1137,11 @@ configure_freeradius_sql_file() {
     ' "$sql_file" > "$tmp_sql_file" && cat "$tmp_sql_file" > "$sql_file"
     rm -f "$tmp_sql_file"
     configure_freeradius_stale_session_queries "$sql_file"
+    node "$SOURCE_DIR/deploy/radius-sql-identity.js" queries "$sql_file"
   else
     sed -i -E '/^[[:space:]]*sql_user_name[[:space:]]*=/d' "$sql_file" || true
+    # The included PostgreSQL queries own this option; avoid conflicting values.
+    sed -i -E '/^[[:space:]]*auto_escape[[:space:]]*=/d' "$sql_file"
   fi
   sed -i -E 's/^[[:space:]]*#?[[:space:]]*read_clients = .*/        read_clients = yes/' "$sql_file" || true
   sed -i -E 's/^[[:space:]]*client_table = .*/        client_table = "nas"/' "$sql_file" || true
