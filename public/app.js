@@ -24556,7 +24556,7 @@ function openWaMessagePreviewModal(message = {}) {
   `, async () => {});
 }
 
-function waMessageRows(messages = [], startNo = 1) {
+function waMessageRows(messages = [], startNo = 1, gatewayEnabled = false) {
   return messages.map((message, index) => {
     const errorText = waMessageTransientError(message);
     const recipientMarker = waMessageRecipientMarker(message);
@@ -24583,7 +24583,7 @@ function waMessageRows(messages = [], startNo = 1) {
       </td>
       <td>
         <div class="wa-message-row-actions">
-          ${waMessageCanSend(message) ? `<button class="ghost-button compact" type="button" data-wa-message-send="${escapeHtml(message.id)}">Send</button>` : ''}
+          ${gatewayEnabled && waMessageCanSend(message) ? `<button class="ghost-button compact" type="button" data-wa-message-send="${escapeHtml(message.id)}">Send</button>` : ''}
           <button class="danger-button compact" type="button" data-wa-message-delete="${escapeHtml(message.id)}">Delete</button>
         </div>
       </td>
@@ -25078,7 +25078,7 @@ async function renderWaGateway() {
           </div>
           <div class="field full">
             <span>Kecepatan kirim</span>
-            <div class="compact-text muted">Otomatis: pembayaran dan voucher diprioritaskan cepat, sedangkan broadcast dan postpaid billing cycle dikirim bertahap dengan jeda aman.</div>
+            <div class="compact-text muted">${settings.enabled === true ? 'Pembayaran dan voucher diprioritaskan. Broadcast dan tagihan massal dikirim bertahap.' : 'Gateway nonaktif. Pesan baru tidak disimpan atau dijadwalkan.'}</div>
           </div>
           <input name="quietStart" type="hidden" value="00:00">
           <input name="quietEnd" type="hidden" value="23:59">
@@ -25088,7 +25088,7 @@ async function renderWaGateway() {
               <button class="ghost-button" id="openWaTemplates" type="button">Templates</button>
               <button class="ghost-button" id="openWaHotspotTemplates" type="button">Template Hotspot</button>
               <button class="ghost-button" id="openWaTicketTemplates" type="button">Template Tiket</button>
-              <button class="ghost-button" id="openWaBroadcast" type="button">Broadcast</button>
+              <button class="ghost-button" id="openWaBroadcast" type="button" ${settings.enabled === true ? '' : 'disabled'}>Broadcast</button>
             </div>
           </div>
           <div class="modal-actions field full">
@@ -25100,7 +25100,7 @@ async function renderWaGateway() {
         <div class="section-head">
           <h3>Pesan Terkirim</h3>
           <div class="row-actions wa-message-batch-actions" id="waMessageBatchActions" hidden>
-            <button class="ghost-button compact" id="waMessageBatchResend" type="button">Resend</button>
+            <button class="ghost-button compact" id="waMessageBatchResend" type="button" ${settings.enabled === true ? '' : 'disabled'}>Resend</button>
             <button class="danger-button compact" id="waMessageBatchDelete" type="button">Delete</button>
           </div>
         </div>
@@ -25120,7 +25120,7 @@ async function renderWaGateway() {
                   <th>Action</th>
                 </tr>
               </thead>
-            <tbody>${messages.length ? waMessageRows(messages, waStartNo) : '<tr><td colspan="7">Belum ada pesan.</td></tr>'}</tbody>
+            <tbody>${messages.length ? waMessageRows(messages, waStartNo, settings.enabled === true) : '<tr><td colspan="7">Belum ada pesan.</td></tr>'}</tbody>
           </table>
         </div>
         ${waMessagePaginationControls(pagination)}
@@ -25171,6 +25171,8 @@ async function renderWaGateway() {
   document.getElementById('waGatewayForm')?.addEventListener('submit', async (event) => {
     event.preventDefault();
     const raw = formData(event.currentTarget);
+    if (settings.enabled === true && raw.enabled !== true &&
+        !window.confirm('Nonaktifkan WhatsApp Gateway? Pesan yang masih antre akan dibatalkan.')) return;
     await api('/api/wa-gateway', {
       method: 'PUT',
       body: JSON.stringify({

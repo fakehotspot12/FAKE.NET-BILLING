@@ -254,8 +254,7 @@ test('bad gateway credentials do not trigger automatic session or service restar
 test('automatic recovery is checked by the existing sender and never starts another timer', () => {
   const server = fs.readFileSync(path.join(__dirname, '..', 'src/server.js'), 'utf8');
   const sender = server.slice(server.indexOf('async function runWaGatewaySender'), server.indexOf('async function runWaGatewaySender') + 1300);
-  assert.match(sender, /if \(settings.enabled && provider === 'waha'\)/);
-  assert.match(sender, /await waGatewayRecovery\.observe/);
+  assert.match(sender, /if \(settings.enabled !== true \|\| provider !== 'waha'\) return [^;]+;\s+await waGatewayRecovery\.observe/);
   const module = fs.readFileSync(path.join(__dirname, '..', 'src/whatsapp-recovery.js'), 'utf8');
   assert.doesNotMatch(module, /setInterval|logout|method:\s*['"]DELETE/);
 });

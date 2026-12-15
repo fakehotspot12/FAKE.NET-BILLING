@@ -11489,6 +11489,34 @@ function normalizeWaTemplateVariableText(template = '', key = '') {
   return next;
 }
 
+function requireWaGatewayEnabled(data) {
+  if (data.settings?.waGateway?.enabled !== true) throw new Error('WhatsApp Gateway nonaktif. Aktifkan dan simpan pengaturan terlebih dahulu.');
+}
+
+function updateWaGatewaySettings(store, payload, now = new Date()) {
+  const previous = store.settings.waGateway || {};
+  const next = sanitizeWaGatewaySettings(payload, previous);
+  store.settings.waGateway = next;
+  if (next.enabled === (previous.enabled === true)) return 0;
+  const timestamp = now.toISOString();
+  if (next.enabled) next.enabledSince = timestamp;
+  // An explicit switch is different from a temporary disconnect. Invalidate
+  // old jobs, including leftovers from installations that were already off.
+  let cancelled = 0;
+  for (const row of store.waMessages || []) {
+    if (row.status !== 'queued') continue;
+    row.status = 'cancelled';
+    row.lastError = 'Antrean dibatalkan karena WhatsApp Gateway dinonaktifkan.';
+    row.queueRevision = (Number(row.queueRevision) || 0) + 1;
+    row.queueJobId = '';
+    row.enqueuedAt = '';
+    row.updatedAt = timestamp;
+    if (row.type === 'wifiku-otp') row.text = 'OTP dibatalkan.';
+    cancelled++;
+  }
+  return cancelled;
+}
+
 function sanitizeWaGatewaySettings(payload = {}, current = {}) {
   const templates = payload.templates && typeof payload.templates === 'object' ? payload.templates : {};
   const templateBase = Object.fromEntries(Object.entries(
@@ -12319,6 +12347,11 @@ function standaloneBillingAutomation(data = {}, actor = { username: 'billing-aut
   const unpaidByCustomer = new Map();
   const paidCoverage = paidInvoiceCoverageByCustomer(data);
   const waAutomationEnabled = data.settings?.waGateway?.enabled === true;
+  const enabledSince = Date.parse(data.settings?.waGateway?.enabledSince);
+  const activation = Number.isFinite(enabledSince) ? new Date(enabledSince) : null;
+  const sendTime = sanitizeTime(settings.notificationSendTime, '08:00');
+  const firstNotificationDay = activation
+    ? addDaysIso(localTodayIso(activation), localTimeText(activation) > sendTime ? 1 : 0) : '';
   const invoiceIssuedAutomationEnabled = waAutomationEnabled && settings.notifyInvoiceIssued !== false
     && Number(settings.fixedInvoiceAdvanceDays ?? 7) > 0;
   const notificationSendReady = billingAutomationTimeReady(settings, 'notificationSendTime', now, '08:00');
@@ -12347,6 +12380,7 @@ function standaloneBillingAutomation(data = {}, actor = { username: 'billing-aut
       if (!['pending', 'overdue'].includes(status) || !invoice.dueDate) continue;
       if (!invoiceUncoveredPeriods(invoice, paidCoverage).length) continue;
       const reminderStart = addDaysIso(invoice.dueDate, -reminderDays);
+      if (firstNotificationDay && reminderStart < firstNotificationDay && !(Date.parse(invoice.createdAt) >= enabledSince)) continue;
       if (today < reminderStart || today > invoice.dueDate) continue;
       if (invoice.paymentReminderDueDate === invoice.dueDate && invoice.paymentReminderSentAt) continue;
       const queued = queueInvoiceWaMessage(data, invoice, 'paymentReminder', actor, invoiceAutomationWaOptions(data, invoice));
@@ -12425,6 +12459,8 @@ function standaloneBillingAutomation(data = {}, actor = { username: 'billing-aut
     for (const invoice of data.invoices || []) {
       if (created.includes(invoice)) continue;
       if (invoice.invoiceIssuedPending !== true || invoice.invoiceIssuedSentAt) continue;
+      if (firstNotificationDay && (!invoice.invoiceIssuedDeferredDate || invoice.invoiceIssuedDeferredDate < firstNotificationDay)
+        && !(Date.parse(invoice.createdAt) >= enabledSince)) continue;
       if (!['pending', 'overdue'].includes(invoiceRuntimeStatus(invoice, today))) continue;
       const queued = queueInvoiceWaMessage(data, invoice, 'invoiceIssued', actor, invoiceAutomationWaOptions(data, invoice));
       if (!queued) continue;
@@ -13098,6 +13134,7 @@ function paymentGatewayTransactionKindLabel(kind = '') {
 }
 
 function queueHotspotVoucherWa(data = {}, order = {}, vouchers = [], actor = {}) {
+  if (data.settings?.waGateway?.enabled !== true) return null;
   const settings = data.settings?.hotspotVoucherOnline || {};
   if (settings.sendVoucherWa === false || !order.whatsapp || !vouchers.length) return null;
   const values = hotspotVoucherTemplateValues(data, order, vouchers, {});
@@ -16269,8 +16306,9 @@ function pruneWaGatewayMessageHistory(data = {}) {
 }
 
 function queueWaGatewayMessage(data = {}, payload = {}, runtime = {}) {
-  data.waMessages = Array.isArray(data.waMessages) ? data.waMessages : [];
   const settings = data.settings?.waGateway || {};
+  if (settings.enabled !== true) return null;
+  data.waMessages = Array.isArray(data.waMessages) ? data.waMessages : [];
   const now = Date.now();
   const type = String(payload.type || 'paymentReminder').trim() || 'paymentReminder';
   const phone = normalizeLocalPhone(payload.phone);
@@ -16316,7 +16354,7 @@ function queueWaGatewayMessage(data = {}, payload = {}, runtime = {}) {
     throttleDelaySeconds: throttle.delaySeconds,
     throttleBatchSize: bulk ? throttle.maxPerBatch : 0,
     throttleBatchPauseSeconds: bulk ? throttle.batchPauseSeconds : 0,
-    status: settings.enabled ? 'queued' : 'draft',
+    status: 'queued',
     scheduledAt: payload.scheduledAt || new Date(now + scheduleMs).toISOString(),
     expiresAt: payload.expiresAt || '',
     attempts: 0,
@@ -16374,7 +16412,7 @@ function ensurePaymentPaidInvoiceLinkText(text = '', values = {}) {
 }
 
 function queueInvoiceWaMessage(data = {}, invoice = {}, type = 'paymentReminder', actor = {}, options = {}) {
-  if (data.settings?.billing?.migrationHold === true) return null;
+  if (data.settings?.billing?.migrationHold === true || data.settings?.waGateway?.enabled !== true) return null;
   const settings = data.settings?.waGateway || {};
   const billingSettings = data.settings?.billing || {};
   const notificationAllowed = type === 'paymentReminder'
@@ -16429,11 +16467,12 @@ function broadcastRecipients(data = {}, filters = {}) {
       const values = [customer.nas, customer.site, nas.id, nas.name, nas.address].map((value) => String(value || '').toLowerCase());
       if (!values.includes(selectedNas)) return false;
     }
-    return Boolean(normalizeWaPhone(customer.whatsapp || customer.phone));
+    return isValidIndonesianWaPhone(customer.whatsapp || customer.phone);
   });
 }
 
 function queueBroadcastMessages(data = {}, payload = {}, actor = {}) {
+  requireWaGatewayEnabled(data);
   const subject = String(payload.subject || '').trim();
   const text = String(payload.text || payload.message || '').trim();
   if (!text) throw new Error('Text broadcast wajib diisi');
@@ -16445,14 +16484,16 @@ function queueBroadcastMessages(data = {}, payload = {}, actor = {}) {
     deferPrune: true
   };
   for (const customer of recipients) {
-    queued.push(queueWaGatewayMessage(data, {
+    const before = data.waMessages?.length || 0;
+    const message = queueWaGatewayMessage(data, {
       type: 'broadcast',
       phone: normalizeLocalPhone(customer.whatsapp || customer.phone),
       recipientName: customer.name || customer.username || '',
       subject: subject || 'Broadcast',
       text: [subject ? `*${subject}*` : '', text].filter(Boolean).join('\n\n'),
       actorName: actor.name || actor.username || ''
-    }, runtime));
+    }, runtime);
+    if (message && data.waMessages.length > before) queued.push(message);
   }
   pruneWaGatewayMessageHistory(data);
   return { queued, recipientCount: recipients.length };
@@ -16789,7 +16830,7 @@ async function ensureWahaSessionReady(settings = {}) {
   }
   const staleStarting = wahaStartingSessionIsStale(settings, status);
   if (wahaIsConnected(status)) return status;
-  if (wahaNeedsStart(status) || staleStarting) {
+  if ((wahaNeedsStart(status) && !wahaNeedsQr(status)) || staleStarting) {
     await wahaStartSession(settings).catch(() => null);
     await waitMs(1000);
     status = await wahaSessionStatus(settings, { timeoutMs: Math.min(5000, WA_GATEWAY_HTTP_TIMEOUT_MS) }).catch(() => status);
@@ -17027,6 +17068,7 @@ async function loadWahaQr(settings = {}) {
 }
 
 async function deliverWaMessage(settings = {}, message = {}) {
+  if (settings.enabled !== true) return null;
   const provider = normalizeWaProvider(settings.provider || message.provider || 'waha');
   if (provider !== 'waha') {
     throw new Error(`Provider ${provider} belum memakai worker lokal. Pilih Whatsapp Gateway untuk pengiriman otomatis.`);
@@ -17037,7 +17079,17 @@ async function deliverWaMessage(settings = {}, message = {}) {
     error.status = 400;
     throw error;
   }
-  await ensureWahaSessionReady(settings);
+  try {
+    await ensureWahaSessionReady(settings);
+  } catch (error) {
+    // No sendText request has been made. A lost response after sending is different.
+    error.waGatewaySessionUnavailable = true;
+    throw error;
+  }
+  const latest = await loadStore();
+  const current = (latest.waMessages || []).find(row => row.id === message.id);
+  if (latest.settings?.waGateway?.enabled !== true || current?.status !== 'queued'
+      || Number(current.queueRevision || 0) !== Number(message.queueRevision || 0)) return null;
   const payload = await wahaJson(settings, '/api/sendText', {
     method: 'POST',
     body: JSON.stringify({
@@ -17057,6 +17109,40 @@ let waGatewayQueueStartPromise = null;
 let waGatewaySenderRunning = false;
 let waGatewaySenderTimer = null;
 let waGatewayLastDeliveryAt = 0;
+
+function waBroadcastPauseUntil(messages, now = Date.now()) {
+  // Scheduled pauses may have elapsed while the phone was unlinked.
+  const { maxPerBatch, batchPauseSeconds } = WA_GATEWAY_BULK_PROFILES.broadcast;
+  const pause = batchPauseSeconds * 1000;
+  const times = messages.filter(row => row.type === 'broadcast' && row.sentAt)
+    .map(row => Date.parse(row.sentAt)).filter(time => time <= now).sort((a, b) => b - a);
+  if (times.length < maxPerBatch || now - times[0] >= pause) return 0;
+  for (let i = 1; i < maxPerBatch; i++) {
+    if (times[i - 1] - times[i] >= pause) return 0;
+  }
+  return times[0] + pause;
+}
+
+function deferWaGatewayJob(current, revision, scheduledAt) {
+  if (!current || current.status !== 'queued' || Number(current.queueRevision || 0) !== revision) return false;
+  current.queueRevision = revision + 1;
+  current.queueJobId = '';
+  current.enqueuedAt = '';
+  current.scheduledAt = new Date(Math.max(Date.parse(current.scheduledAt) || 0, scheduledAt)).toISOString();
+  current.updatedAt = new Date().toISOString();
+  return true;
+}
+
+async function waGatewayRelayReady(settings, due, check = ensureWahaSessionReady) {
+  // OTP keeps its short expiry and bounded retry policy.
+  if (!due.some(row => row.type !== 'wifiku-otp')) return due;
+  try {
+    await check(settings);
+    return due;
+  } catch {
+    return due.filter(row => row.type === 'wifiku-otp');
+  }
+}
 
 async function waitForWaGatewayDeliverySlot(settings = {}, message = {}) {
   const minimumDelayMs = Math.max(3, Number(waGatewayMessageDelaySeconds(settings, message) || WA_GATEWAY_TRANSACTIONAL_DELAY_SECONDS)) * 1000;
@@ -17098,21 +17184,28 @@ async function processWaGatewayQueueJob(job) {
   const settings = data.settings?.waGateway || {};
   const provider = normalizeWaProvider(settings.provider || 'waha');
   const bypassSendWindow = String(message.type || '') === 'wifiku-otp';
-  if (!settings.enabled || provider !== 'waha' || (!bypassSendWindow && !withinWaSendWindow(settings, new Date()))) {
-    await mutate((store) => {
+  const defer = async until => {
+    await mutate(store => {
       const current = (store.waMessages || []).find((item) => item.id === messageId);
-      if (!current || Math.max(0, Number(current.queueRevision) || 0) !== revision || current.status !== 'queued') return;
-      current.queueRevision = revision + 1;
-      current.queueJobId = '';
-      current.scheduledAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
-      current.updatedAt = new Date().toISOString();
+      return deferWaGatewayJob(current, revision, until);
     }, { collections: ['waMessages'], includeCore: false });
+  };
+  if (settings.enabled !== true) return { skipped: true, reason: 'gateway-disabled' };
+  if (provider !== 'waha' || (!bypassSendWindow && !withinWaSendWindow(settings, new Date()))) {
+    await defer(Date.now() + 15 * 60 * 1000);
     return {
       skipped: true,
-      reason: !settings.enabled ? 'gateway-disabled' : provider !== 'waha' ? 'provider-disabled' : 'outside-send-window'
+      reason: provider !== 'waha' ? 'provider-disabled' : 'outside-send-window'
     };
   }
 
+  if (message.type === 'broadcast') {
+    const pauseUntil = waBroadcastPauseUntil(data.waMessages);
+    if (pauseUntil) {
+      await defer(pauseUntil);
+      return { skipped: true, reason: 'broadcast-pause' };
+    }
+  }
   try {
     await waitForWaGatewayDeliverySlot(settings, message);
     if (message.type === 'oltTicket') {
@@ -17123,6 +17216,7 @@ async function processWaGatewayQueueJob(job) {
       }
     }
     const delivery = await deliverWaMessage(settings, message);
+    if (!delivery) return { skipped: true, reason: 'gateway-disabled-or-stale' };
     const sentAt = new Date().toISOString();
     await mutate((store) => {
       const current = (store.waMessages || []).find((item) => item.id === messageId);
@@ -17150,6 +17244,10 @@ async function processWaGatewayQueueJob(job) {
       providerMessageId: delivery.providerMessageId || ''
     };
   } catch (error) {
+    if (error.waGatewaySessionUnavailable && !bypassSendWindow) {
+      await defer(Date.now() + WA_GATEWAY_SEND_INTERVAL_MS);
+      return { skipped: true, reason: 'session-unavailable' };
+    }
     const transient = isTransientWaGatewayError(error);
     const attemptNumber = Math.max(1, Number(job.attemptsMade || 0) + 1);
     const maximumAttempts = Math.max(1, Number(job.opts?.attempts || 1));
@@ -17240,62 +17338,6 @@ async function waGatewayQueueStatus(timeoutMs = 1500) {
   }
 }
 
-function waGatewayDraftIsRecoverable(data = {}, message = {}, messages = data.waMessages || []) {
-  if (data.settings?.waGateway?.enabled !== true) return false;
-  if (String(message.status || '').toLowerCase() !== 'draft') return false;
-  const isVoucherDelivery = ['voucherIssued', 'hotspotVoucherPaid', 'voucherExpired'].includes(String(message.type || ''));
-  if ((!isVoucherDelivery && !message.invoiceId) || !message.phone || !String(message.text || '').trim()) return false;
-  const invoice = (data.invoices || []).find((item) => item.id === message.invoiceId);
-  if (!invoice && !isVoucherDelivery) return false;
-  const invoiceStatus = invoice ? invoiceRuntimeStatus(invoice) : '';
-  const relevant = isVoucherDelivery
-    || (['paymentPaid', 'accountActive'].includes(message.type)
-      ? invoiceStatus === 'paid'
-      : ['invoiceIssued', 'paymentReminder', 'invoiceOverdue', 'accountSuspend'].includes(message.type)
-        && ['pending', 'overdue'].includes(invoiceStatus));
-  if (!relevant) return false;
-  return !messages.some((other) => {
-    return other.id !== message.id
-      && String(other.invoiceId || '') === String(message.invoiceId || '')
-      && other.type === message.type
-      && (!isVoucherDelivery || (
-        normalizeLocalPhone(other.phone) === normalizeLocalPhone(message.phone)
-        && String(other.text || '') === String(message.text || '')
-      ))
-      && ['queued', 'sent', 'delivered', 'read', 'seen'].includes(String(other.status || '').toLowerCase());
-  });
-}
-
-function recoverRelevantWaGatewayDrafts(data = {}) {
-  const messages = Array.isArray(data.waMessages) ? data.waMessages : [];
-  const recovered = [];
-  const nowDate = new Date();
-  const now = nowDate.toISOString();
-  let bulkQueuedCount = waGatewayQueuedBulkMessages(data).length;
-  for (const message of messages) {
-    if (!waGatewayDraftIsRecoverable(data, message, messages)) continue;
-    const profile = WA_GATEWAY_TRANSACTIONAL_TYPES.has(message.type) ? 'transactional' : waGatewayMessageThrottleProfile(message);
-    const bulk = profile !== 'transactional';
-    const throttle = waGatewayThrottleProfile(data.settings?.waGateway || {}, profile);
-    message.status = 'queued';
-    message.deliveryMode = bulk ? 'bulk' : 'transactional';
-    message.bulkProfile = profile;
-    message.throttleVersion = WA_GATEWAY_THROTTLE_VERSION;
-    message.throttleDelaySeconds = throttle.delaySeconds;
-    message.throttleBatchSize = bulk ? throttle.maxPerBatch : 0;
-    message.throttleBatchPauseSeconds = bulk ? throttle.batchPauseSeconds : 0;
-    message.scheduledAt = bulk
-      ? new Date(nowDate.getTime() + waGatewayBulkScheduleOffsetMs(bulkQueuedCount++, message.type, message.phone, message.text, throttle)).toISOString()
-      : now;
-    message.queueRevision = Math.max(0, Number(message.queueRevision) || 0) + 1;
-    message.queueJobId = '';
-    message.enqueuedAt = '';
-    message.updatedAt = now;
-    recovered.push(message);
-  }
-  return recovered;
-}
-
 function waGatewayQueuedBulkMessages(data = {}) {
   return (data.waMessages || []).filter((message) => {
     if (String(message.status || '') !== 'queued') return false;
@@ -17345,29 +17387,14 @@ async function runWaGatewaySender(reason = 'interval', options = {}) {
     let data = await loadStore();
     let settings = data.settings?.waGateway || {};
     let provider = normalizeWaProvider(settings.provider || 'waha');
-    if (settings.enabled && provider === 'waha') {
-      await waGatewayRecovery.observe({ ...settings, baseUrl: wahaBaseUrl(settings) });
-    }
+    if (settings.enabled !== true || provider !== 'waha') return { queued: 0, skipped: true };
+    await waGatewayRecovery.observe({ ...settings, baseUrl: wahaBaseUrl(settings) });
     if((data.waMessages||[]).some(message=>message.type==='oltTicket'&&message.status==='queued')){
       const normalized=await mutate(store=>oltTicketing.normalizeQueuedTicketMessages(store),{collections:['waMessages'],includeCore:true,shouldPersist:result=>result.changed});
       if(normalized.result.changed)data=normalized.data;
     }
-    if (!settings.enabled || provider !== 'waha' || (!options.ignoreWindow && !withinWaSendWindow(settings, now))) {
+    if (!options.ignoreWindow && !withinWaSendWindow(settings, now)) {
       return { queued: 0, skipped: true };
-    }
-    const hasRecoverableDraft = (data.waMessages || []).some((message) => {
-      return waGatewayDraftIsRecoverable(data, message, data.waMessages || []);
-    });
-    if (hasRecoverableDraft) {
-      const recovered = await mutate(
-        (store) => recoverRelevantWaGatewayDrafts(store),
-        { collections: ['waMessages'], includeCore: false }
-      );
-      if (recovered.result.length) {
-        data = recovered.data;
-        settings = data.settings?.waGateway || {};
-        provider = normalizeWaProvider(settings.provider || 'waha');
-      }
     }
     const hasOutdatedBulkSchedule = waGatewayQueuedBulkMessages(data)
       .some((message) => Number(message.throttleVersion || 0) !== WA_GATEWAY_THROTTLE_VERSION);
@@ -17384,7 +17411,7 @@ async function runWaGatewaySender(reason = 'interval', options = {}) {
     }
     const queue = await ensureWaGatewayQueue();
     const maxPerBatch = Math.max(1, Math.min(200, Number(settings.maxPerBatch || 20) || 20));
-    const dueMessages = (data.waMessages || [])
+    const due = (data.waMessages || [])
       .filter((message) => {
         if (options.messageId && message.id !== options.messageId) return false;
         if (String(message.status || '') !== 'queued') return false;
@@ -17393,7 +17420,11 @@ async function runWaGatewaySender(reason = 'interval', options = {}) {
       })
       .sort((a,b)=>(Number(a.priority)||messagePriority(a.type))-(Number(b.priority)||messagePriority(b.type)))
       .slice(0, maxPerBatch);
-    if (!dueMessages.length) return { queued: 0 };
+    if (!due.length) return { queued: 0 };
+    const dueMessages = await waGatewayRelayReady(settings, due);
+    if (!dueMessages.length) return { queued: 0, skipped: true, reason: 'session-unavailable' };
+    const latest = await loadStore();
+    if (latest.settings?.waGateway?.enabled !== true) return { queued: 0, skipped: true };
 
     const results = [];
     for (const message of dueMessages) {
@@ -21775,6 +21806,7 @@ async function handleApi(req, res, url) {
     });
     const expiresAt = new Date(Date.now() + settings.otpTtlMinutes * 60 * 1000).toISOString();
     const { result: queuedMessage } = await mutate((store) => {
+      if (store.settings?.waGateway?.enabled !== true) return null;
       supersedeQueuedWifiKuOtp(store, phone);
       return queueWaGatewayMessage(store, {
         phone,
@@ -21787,7 +21819,11 @@ async function handleApi(req, res, url) {
         expiresAt
       });
     }, { collections: ['waMessages'], includeCore: false });
-    if (queuedMessage) {
+    if (!queuedMessage) {
+      wifiKuOtpChallenges.delete(id);
+      badRequest(res, 'WhatsApp Gateway nonaktif. OTP tidak dikirim.');
+      return;
+    } else {
       const dispatch = await runWaGatewaySender('wifiku-otp', {
         ignoreWindow: true,
         messageId: queuedMessage.id
@@ -26256,6 +26292,10 @@ async function handleApi(req, res, url) {
   if (method === 'POST' && pathname === '/api/monitoring/billing-reminder') {
     const authContext = await requirePermission(req, res, 'billing-monitor:read');
     if (!authContext) return;
+    if (authContext.data.settings?.waGateway?.enabled !== true) {
+      badRequest(res, 'WhatsApp Gateway nonaktif. Pengingat tidak dikirim.');
+      return;
+    }
     const payload = await readBody(req);
     const invoiceId = String(payload.invoiceId || payload.id || payload.radbooxInvoiceId || payload.reminderId || '').trim();
     const invoiceNo = String(payload.invoiceNo || '').trim();
@@ -26297,12 +26337,17 @@ async function handleApi(req, res, url) {
           bulkProfile: payload.bulk === true ? 'billingCycle' : '',
           actorName: authContext.user.name || authContext.user.username
         });
+        if (!queued) return null;
         addActivity(data, 'monitoring', `Reminder WA invoice ${invoiceNumber} disiapkan`, {
           invoiceId: invoice.id,
           customerName: customer.name || invoice.customerName || ''
         });
         return queued;
       });
+      if (!result) {
+        badRequest(res, 'WhatsApp Gateway nonaktif. Pengingat tidak dikirim.');
+        return;
+      }
       sendJson(res, 200, {
         ok: true,
         source: 'standalone',
@@ -27809,6 +27854,7 @@ async function handleApi(req, res, url) {
     }
     try {
       const { result } = await mutate((store) => {
+        requireWaGatewayEnabled(store);
         const idSet = new Set(ids);
         let queued = 0;
         const now = new Date().toISOString();
@@ -27893,6 +27939,7 @@ async function handleApi(req, res, url) {
     const messageId = decodeURIComponent(waMessageSendMatch[1] || '');
     try {
       const { result } = await mutate((store) => {
+        requireWaGatewayEnabled(store);
         const message = (store.waMessages || []).find((item) => item.id === messageId);
         if (!message) throw new Error('Pesan WA tidak ditemukan');
         if(message.type==='oltTicket'&&(message.status==='cancelled'||message.sentAt||['sent','delivered','read','seen'].includes(message.status)))throw new Error('Pesan tiket dibatalkan atau sudah terkirim; pengiriman ulang diblokir');
@@ -27962,9 +28009,10 @@ async function handleApi(req, res, url) {
     try {
       const { data } = await mutate((store) => {
         store.settings = store.settings || {};
-        store.settings.waGateway = sanitizeWaGatewaySettings(payload.waGateway || payload, store.settings.waGateway || {});
+        const cancelled = updateWaGatewaySettings(store, payload.waGateway || payload);
         addActivity(store, 'settings', `Whatsapp Gateway diperbarui oleh ${authContext.user.name || authContext.user.username}`, {
           action: 'wa-gateway-update',
+          cancelled,
           provider: store.settings.waGateway.provider
         });
       });
@@ -28823,7 +28871,13 @@ module.exports = {
     paymentGatewayReportPayload,
     queueWaGatewayMessage,
     supersedeQueuedWifiKuOtp,
-    recoverRelevantWaGatewayDrafts,
+    updateWaGatewaySettings,
+    queueInvoiceWaMessage,
+    queueHotspotVoucherWa,
+    waGatewayRelayReady,
+    deferWaGatewayJob,
+    waBroadcastPauseUntil,
+    queueBroadcastMessages,
     reactivateCustomerAfterPaidInvoice,
     finalizePaidInvoiceRadiusActivation,
     isTripayRetailChannel,

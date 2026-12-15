@@ -451,8 +451,20 @@ test('disabling notifications during throttle wait stops delivery without touchi
 test('claim API immediately cancels pending fault broadcasts without adding a claim notification',async()=>{
  const message=await ticketOutbox();const result=await request('technician','POST','/tickets/ticket-unit/claim');assert.equal(result.status,200);assert.equal(fixture.waMessages.length,1);assert.equal(fixture.waMessages[0].id,message.id);assert.equal(fixture.waMessages[0].status,'cancelled');assert.equal(fixture.oltTickets[0].assignedTo,'technician');
 });
+test('disabled gateway rejects manual sends and broadcasts without mutating history',async()=>{
+ reset();fixture.settings.waGateway.enabled=false;
+ fixture.waMessages=[{id:'old',type:'invoiceIssued',status:'failed',queueRevision:1}];
+ const original=structuredClone(fixture.waMessages);
+ for(const [path,body] of [['/api/wa-gateway/messages/old/send',{}],['/api/wa-gateway/messages/batch-resend',{ids:['old']}],['/api/wa-gateway/broadcast',{text:'Info'}],['/api/monitoring/billing-reminder',{invoiceId:'old'}]]){
+   const response=await request('admin','POST',path,body);
+   assert.equal(response.status,400,path);
+   assert.match(response.body.error,/nonaktif/);
+ }
+ assert.deepEqual(fixture.waMessages,original);
+});
 test('manual resend cannot restore cancelled ticket messages, including mixed batch requests',async()=>{
  reset();fixture.waMessages=[{id:'cancelled-ticket',type:'oltTicket',status:'cancelled',queueRevision:3},{id:'invoice-message',type:'invoiceIssued',status:'failed',queueRevision:0}];
+ fixture.settings.waGateway.enabled=true;
  assert.equal((await request('admin','POST','/api/wa-gateway/messages/cancelled-ticket/send')).status,400);assert.equal(fixture.waMessages[0].status,'cancelled');assert.equal((await request('admin','POST','/api/wa-gateway/messages/batch-resend',{ids:['cancelled-ticket']})).status,400);
  const result=await request('admin','POST','/api/wa-gateway/messages/batch-resend',{ids:['cancelled-ticket','invoice-message']});assert.equal(result.status,200);assert.equal(fixture.waMessages[0].status,'cancelled');assert.equal(fixture.waMessages[0].queueRevision,3);assert.equal(fixture.waMessages[1].status,'queued');
 });

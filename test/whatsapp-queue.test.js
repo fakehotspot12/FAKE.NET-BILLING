@@ -271,51 +271,114 @@ test('WAHA webhook signature only accepts the raw body HMAC', () => {
   }, raw, secret), /tidak cocok/);
 });
 
-test('enabling Whatsapp recovers only relevant invoice drafts automatically', () => {
-  const data = createDefaultStore();
-  data.settings.waGateway.enabled = true;
-  data.invoices.push(
-    { id: 'inv-draft-pending', status: 'pending', amount: 100000, dueDate: '2099-07-20' },
-    { id: 'inv-draft-paid', status: 'paid', amount: 100000, paidAt: '2026-07-19' }
-  );
-  data.waMessages.push(
-    {
-      id: 'wa-draft-relevant', status: 'draft', type: 'paymentReminder', invoiceId: 'inv-draft-pending',
-      phone: '081234567890', text: 'Tagihan belum dibayar', queueRevision: 0
-    },
-    {
-      id: 'wa-draft-obsolete', status: 'draft', type: 'paymentReminder', invoiceId: 'inv-draft-paid',
-      phone: '081234567891', text: 'Tagihan belum dibayar', queueRevision: 0
+test('disabled or missing gateway never creates an outbox record for any message type', () => {
+  for (const enabled of [undefined, false, 'false', 'true', 0, 1]) {
+    const data = { settings: { waGateway: { enabled } } };
+    for (const type of ['broadcast', 'paymentPaid', 'invoiceIssued', 'paymentReminder', 'accountSuspend',
+      'accountActive', 'voucherIssued', 'voucherExpired', 'hotspotVoucherPaid', 'wifiku-otp', 'oltTicket', 'other']) {
+      const row = serverInternals.queueWaGatewayMessage(data, { type, phone: '081234567890', text: 'Test', status: 'queued' });
+      assert.equal(row, null);
     }
-  );
-
-  const recovered = serverInternals.recoverRelevantWaGatewayDrafts(data);
-
-  assert.deepEqual(recovered.map((message) => message.id), ['wa-draft-relevant']);
-  assert.equal(data.waMessages[0].status, 'queued');
-  assert.equal(data.waMessages[0].deliveryMode, 'transactional');
-  assert.equal(data.waMessages[0].queueRevision, 1);
-  assert.equal(data.waMessages[1].status, 'draft');
+    assert.equal(data.waMessages, undefined);
+  }
 });
 
-test('enabling Whatsapp recovers voucher delivery drafts automatically', () => {
+test('disabled gateway skips invoice and voucher notices, but keeps the underlying records', () => {
+  const data = createDefaultStore();
+  const invoice = { id: 'inv', status: 'paid', phone: '081234567890' };
+  data.invoices.push(invoice);
+  const original = structuredClone(data);
+  assert.equal(serverInternals.queueInvoiceWaMessage(data, invoice, 'paymentPaid'), null);
+  assert.equal(serverInternals.queueHotspotVoucherWa(data, { whatsapp: invoice.phone }, [{ username: 'unit' }]), null);
+  assert.deepEqual(data, original);
+});
+
+test('disabled gateway rejects broadcast before expanding the recipient list', () => {
+  const data = createDefaultStore();
+  assert.throws(() => serverInternals.queueBroadcastMessages(data, { text: 'Info' }), /nonaktif/);
+  assert.deepEqual(data.waMessages, []);
+});
+
+test('enabling the gateway never promotes old drafts or queues from a disabled installation', () => {
+  const data = createDefaultStore();
+  data.waMessages = [
+    { id: 'old-draft', type: 'paymentPaid', status: 'draft' },
+    { id: 'old-queue', type: 'paymentPaid', status: 'queued', queueRevision: 3 },
+    { id: 'delivered', type: 'broadcast', status: 'delivered' }
+  ];
+  const now = new Date('2026-12-15T09:00:00Z');
+  assert.equal(serverInternals.updateWaGatewaySettings(data, { enabled: true }, now), 1);
+  assert.deepEqual(data.waMessages.map(m => m.status), ['draft', 'cancelled', 'delivered']);
+  assert.equal(data.waMessages[1].queueRevision, 4);
+  assert.equal(data.settings.waGateway.enabledSince, now.toISOString());
+  const queued = serverInternals.queueWaGatewayMessage(data, { type: 'broadcast', phone: '081234567890', text: 'Baru' });
+  assert.equal(serverInternals.updateWaGatewaySettings(data, { enabled: true }), 0);
+  assert.equal(queued.status, 'queued');
+  assert.equal(data.settings.waGateway.enabledSince, now.toISOString());
+});
+
+test('an explicit disable invalidates waiting jobs and prevents a replay on re-enable', () => {
   const data = createDefaultStore();
   data.settings.waGateway.enabled = true;
-  data.waMessages.push({
-    id: 'wa-voucher-draft',
-    status: 'draft',
-    type: 'voucherIssued',
-    phone: '081234567899',
-    text: 'Voucher berhasil',
-    queueRevision: 0
-  });
+  const row = serverInternals.queueWaGatewayMessage(data, { type: 'wifiku-otp', phone: '081234567890', text: '112233' });
+  assert.equal(serverInternals.updateWaGatewaySettings(data, { enabled: false }), 1);
+  assert.equal(row.status, 'cancelled');
+  assert.equal(row.queueRevision, 1);
+  assert(!row.text.includes('112233'));
+  assert.equal(serverInternals.updateWaGatewaySettings(data, { enabled: true }), 0);
+  assert.equal(row.status, 'cancelled');
+});
 
-  const recovered = serverInternals.recoverRelevantWaGatewayDrafts(data);
+test('unpaired gateway checks once per due group without burning delivery attempts', async () => {
+  const due = [{ type: 'paymentPaid', attempts: 9 }, { type: 'broadcast', attempts: 0 }];
+  const original = structuredClone(due);
+  let checks = 0;
+  const offline = async () => { checks++; throw new Error('SCAN_QR_CODE'); };
+  assert.deepEqual(await serverInternals.waGatewayRelayReady({}, due, offline), []);
+  assert.equal(checks, 1);
+  assert.deepEqual(due, original);
+  assert.deepEqual(await serverInternals.waGatewayRelayReady({}, due, async () => ({})), original);
+  const otp = { type: 'wifiku-otp' };
+  assert.deepEqual(await serverInternals.waGatewayRelayReady({}, [otp, ...due], offline), [otp]);
+});
 
-  assert.deepEqual(recovered.map((message) => message.id), ['wa-voucher-draft']);
-  assert.equal(data.waMessages[0].status, 'queued');
-  assert.equal(data.waMessages[0].deliveryMode, 'transactional');
-  assert.equal(data.waMessages[0].queueRevision, 1);
+test('worker deferral after session loss invalidates old jobs without changing retries or sent records', () => {
+  const msg = { status: 'queued', queueRevision: 1, attempts: 9, queueJobId: 'old', enqueuedAt: 'before' };
+  const next = Date.now() + 30000;
+  assert.equal(serverInternals.deferWaGatewayJob(msg, 1, next), true);
+  assert.equal(msg.queueRevision, 2);
+  assert.equal(msg.queueJobId, '');
+  assert.equal(msg.enqueuedAt, '');
+  assert.equal(msg.attempts, 9);
+  assert.equal(msg.status, 'queued');
+  assert.equal(Date.parse(msg.scheduledAt), next);
+  assert.equal(serverInternals.deferWaGatewayJob(msg, 1, next), false);
+  msg.status = 'sent';
+  assert.equal(serverInternals.deferWaGatewayJob(msg, 2, next), false);
+});
+
+test('backlogged broadcasts pause after 100 actual sends even when the scheduled pause has passed', () => {
+  const now = Date.now();
+  const rows = Array.from({ length: 100 }, (_, index) => ({
+    type: 'broadcast', sentAt: new Date(now - index * 30000).toISOString()
+  }));
+  assert.equal(serverInternals.waBroadcastPauseUntil(rows, now), now + 720000);
+  assert.equal(serverInternals.waBroadcastPauseUntil(rows, now + 720000), 0);
+  rows[99].type = 'paymentPaid';
+  assert.equal(serverInternals.waBroadcastPauseUntil(rows, now), 0);
+  rows[99] = { type: 'broadcast', sentAt: new Date(now - 5000000).toISOString() };
+  assert.equal(serverInternals.waBroadcastPauseUntil(rows, now), 0);
+});
+
+test('enabled broadcasts count unique valid recipients and skip pending duplicates', () => {
+  const data = createDefaultStore();
+  data.settings.waGateway.enabled = true;
+  data.customers = ['081234567890','6281234567890','081234567891','0812345678901234567'].map((phone, id) => ({
+    id: String(id), name: 'Demo', phone, status: 'active'
+  }));
+  assert.equal(serverInternals.queueBroadcastMessages(data, { text: 'Info' }).queued.length, 2);
+  assert.equal(serverInternals.queueBroadcastMessages(data, { text: 'Info' }).queued.length, 0);
+  assert.equal(data.waMessages.length, 2);
 });
 
 test('paid online voucher notifications retain transactional priority', () => {
@@ -329,66 +392,20 @@ test('paid online voucher notifications retain transactional priority', () => {
   assert.equal(message.throttleDelaySeconds, 6);
 });
 
-test('enabling Whatsapp recovers paid online voucher drafts without an invoice', () => {
+test('enabled billing cycle batch retains stagger and pause', () => {
   const data = createDefaultStore();
   data.settings.waGateway.enabled = true;
-  data.waMessages.push({
-    id: 'wa-online-voucher-draft', status: 'draft', type: 'hotspotVoucherPaid',
-    phone: '081234567899', text: 'Voucher online berhasil', queueRevision: 0
-  });
-  const recovered = serverInternals.recoverRelevantWaGatewayDrafts(data);
-  assert.deepEqual(recovered.map(message => message.id), ['wa-online-voucher-draft']);
-  assert.equal(recovered[0].deliveryMode, 'transactional');
-});
-
-test('voucher draft recovery does not confuse different customers or voucher codes', () => {
-  const data = createDefaultStore();
-  data.settings.waGateway.enabled = true;
-  data.waMessages.push(
-    { id: 'voucher-already-sent', status: 'delivered', type: 'voucherIssued', phone: '081234567891', text: 'Kode voucher AAA' },
-    { id: 'voucher-other-customer', status: 'draft', type: 'voucherIssued', phone: '081234567892', text: 'Kode voucher BBB' },
-    { id: 'voucher-other-code', status: 'draft', type: 'voucherIssued', phone: '081234567891', text: 'Kode voucher CCC' },
-    { id: 'voucher-duplicate', status: 'draft', type: 'voucherIssued', phone: '6281234567891', text: 'Kode voucher AAA' }
-  );
-  const recovered = serverInternals.recoverRelevantWaGatewayDrafts(data);
-  assert.deepEqual(recovered.map(message => message.id), ['voucher-other-customer', 'voucher-other-code']);
-  assert.equal(data.waMessages[3].status, 'draft');
-});
-
-test('draft recovery preserves safe billing cycle throttling', () => {
-  const data = createDefaultStore();
-  data.settings.waGateway.enabled = true;
-  data.invoices.push({ id: 'inv-cycle-draft', status: 'pending', amount: 100000, dueDate: '2099-10-15' });
-  data.waMessages.push({
-    id: 'wa-cycle-draft', status: 'draft', type: 'paymentReminder', invoiceId: 'inv-cycle-draft',
-    phone: '081234567899', text: 'Reminder cycle', deliveryMode: 'bulk', bulkProfile: 'billingCycle',
-    throttleDelaySeconds: 24, throttleVersion: 2
-  });
-  const recovered = serverInternals.recoverRelevantWaGatewayDrafts(data);
-  assert.equal(recovered.length, 1);
-  assert.equal(recovered[0].deliveryMode, 'bulk');
-  assert.equal(recovered[0].bulkProfile, 'billingCycle');
-  assert.equal(recovered[0].throttleDelaySeconds, 24);
-});
-
-test('recovering a billing cycle batch retains stagger and the batch pause', () => {
-  const data = createDefaultStore();
-  data.settings.waGateway.enabled = true;
-  for (let index = 0; index < 121; index += 1) {
-    const invoiceId = `cycle-recovery-${index}`;
-    data.invoices.push({ id: invoiceId, status: 'pending', amount: 100000, dueDate: '2099-10-15' });
-    data.waMessages.push({
-      id: `wa-cycle-recovery-${index}`, status: 'draft', type: 'paymentReminder', invoiceId,
-      phone: `08123456${String(index).padStart(4, '0')}`, text: `Reminder ${index}`,
-      deliveryMode: 'bulk', bulkProfile: 'billingCycle'
+  let previous = 0;
+  for (let index = 0; index < 121; index++) {
+    const m = serverInternals.queueWaGatewayMessage(data, {
+      type: 'paymentReminder', bulk: true, bulkProfile: 'billingCycle', invoiceId: 'i-' + index,
+      phone: '081234567890', text: 'Reminder'
     });
-  }
-  const recovered = serverInternals.recoverRelevantWaGatewayDrafts(data);
-  assert.equal(recovered.length, 121);
-  for (let index = 1; index < recovered.length; index += 1) {
-    const delay = new Date(recovered[index].scheduledAt) - new Date(recovered[index - 1].scheduledAt);
-    assert.ok(delay >= 24000, `message ${index} lost its spacing`);
-    if (index === 120) assert.ok(delay >= 624000, 'batch pause was lost');
+    const time = Date.parse(m.scheduledAt);
+    assert.equal(m.throttleDelaySeconds, 24);
+    if (index) assert(time - previous >= 24000);
+    if (index === 120) assert(time - previous >= 624000);
+    previous = time;
   }
 });
 

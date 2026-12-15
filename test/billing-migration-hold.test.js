@@ -75,6 +75,22 @@ test('reminder trigger is independent and zero never sends a reminder', () => {
   assert.equal(enabled.reminderInvoices.length, 1);
   assert.equal(enabled.created.length, 0);
 });
+test('activation skips missed reminders and deferred notices but keeps future reminders', () => {
+  const data = zeroScheduleFixture();
+  data.settings.waGateway.enabled = false;
+  Object.assign(data.settings.billing, { notificationBeforeDueDays: 2, notificationSendTime: '08:00', fixedInvoiceAdvanceDays: 0 });
+  data.invoices = [{ id: 'unpaid', customerId: 'sample', period: '2026-12', amount: 100000, status: 'pending',
+    dueDate: '2026-12-10', createdAt: '2026-12-01T00:00:00Z', invoiceIssuedPending: true, invoiceIssuedDeferredDate: '2026-12-07' }];
+  app.updateWaGatewaySettings(data, { enabled: true }, new Date('2026-12-08T05:00:00Z'));
+  const run = () => app.standaloneBillingAutomation(data, {}, { now: new Date('2026-12-09T05:00:00Z') });
+  assert.equal(run().reminderInvoices.length, 0);
+  assert.deepEqual(data.waMessages, []);
+  data.invoices[0].dueDate = '2026-12-11';
+  assert.equal(run().reminderInvoices.length, 1);
+  assert.equal(data.waMessages.length, 1);
+  data.settings.billing.fixedInvoiceAdvanceDays = 7;
+  assert.equal(run().invoiceIssuedInvoices.some(row => row.id === 'unpaid'), false);
+});
 test('saved schedule values survive shape loading and partial settings saves', () => {
   const billing = { postpaidDueDay: 15, fixedInvoiceAdvanceDays: 3, notificationBeforeDueDays: 2, suspendGraceDays: 5, autoTerminateAfterDays: 30, notifyInvoiceIssued: false, notifyPaymentStatus: false, notifyMemberStatus: false, mergeInvoice: true, bhpUsoEnabled: true };
   const shaped = ensureShape({ settings: { billing } }).settings.billing;

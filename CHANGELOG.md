@@ -2,6 +2,15 @@
 
 Semua perubahan penting FAKE.NET Billing dicatat di file ini.
 
+## [4.8.6] - 2026-12-15
+
+### Fixed
+
+- Saat WhatsApp Gateway nonaktif, pesan tidak disimpan sebagai draft atau dimasukkan ke antrean. Broadcast, pengingat manual, dan kirim ulang ikut diblokir.
+- Menonaktifkan gateway membatalkan sisa antrean. Saat diaktifkan, draft lama dan jadwal pemberitahuan yang terlewat tidak diputar ulang.
+- Jika gateway aktif tetapi sesi WhatsApp belum siap, antrean menunggu tanpa menghabiskan jatah kirim. Batas waktu OTP tetap berlaku.
+- Broadcast melewati nomor tidak valid dan pesan identik yang masih antre. Jeda setelah 100 pengiriman tetap berlaku saat koneksi pulih.
+
 ## [4.8.5] - 2026-12-15
 
 ### Fixed

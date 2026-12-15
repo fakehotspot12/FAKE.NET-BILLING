@@ -1756,6 +1756,17 @@ sudah diuji, tanpa mengganti image kustom yang sudah kompatibel. Jika versi
 engine belum dikenal, persiapan berhenti dengan pesan yang jelas; jangan hapus
 folder sesi sebagai langkah pemulihan.
 
+**Gateway nonaktif (bawaan instalasi baru):** pesan tidak dibuat, baik sebagai
+draft maupun antrean. Pembayaran dan penerbitan invoice tetap diproses.
+Mengaktifkan gateway tidak mengirim ulang draft lama atau mengejar jadwal
+notifikasi yang sudah lewat. Menonaktifkan gateway membatalkan pesan yang
+masih antre tanpa menghapus riwayatnya.
+
+**Gateway aktif, tetapi WhatsApp belum tertaut:** pesan menunggu koneksi
+tanpa menghabiskan jatah percobaan kirim. OTP tetap dibatasi masa berlaku.
+Broadcast dikirim bertahap dengan jeda setelah 100 pengiriman. Pembayaran
+dan OTP tetap diprioritaskan.
+
 BullMQ membantu menjaga urutan, retry, dan laju pengiriman. BullMQ maupun WAHA tidak menjamin akun WhatsApp bebas pembatasan; gunakan nomor yang memiliki persetujuan penerima, hindari pesan berulang, dan pertahankan jeda serta jam kirim yang wajar.
 
 ## Verifikasi Login Opsional

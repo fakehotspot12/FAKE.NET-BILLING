@@ -6,6 +6,12 @@ const serverPath=require.resolve('../src/server');
 const serverModule=new Module(serverPath,module);
 serverModule.filename=serverPath;
 serverModule.paths=Module._nodeModulePaths(path.dirname(serverPath));
+const originalRequire=serverModule.require.bind(serverModule);
+let gatewayEnabled=true;
+serverModule.require=name=>name==='./store'?{
+  ...originalRequire(name),
+  loadStore:async()=>({settings:{waGateway:{enabled:gatewayEnabled}},waMessages:[{id:'test-message',status:'queued'}]})
+}:originalRequire(name);
 serverModule._compile(fs.readFileSync(serverPath,'utf8')+'\nmodule.exports.__test.deliverWaMessage = deliverWaMessage;\n',serverPath);
 const gateway=serverModule.exports.__test;
 const app=fs.readFileSync(path.join(__dirname,'../public/app.js'),'utf8');
@@ -34,16 +40,24 @@ function mockGateway(t,response){const requests=[];t.mock.method(globalThis,'fet
   if(pathname==='/api/sessions/default')return Response.json({status:'WORKING'});
   assert.equal(pathname,'/api/sendText');return response();
 });return requests;}
-const settings={baseUrl:'http://gateway.example.test',sender:'default',token:'test-key'};
+const settings={enabled:true,baseUrl:'http://gateway.example.test',sender:'default',token:'test-key'};
+test('turning off the gateway while checking the session stops the send request',async t=>{
+  const requests=mockGateway(t,()=>assert.fail('sendText must not be called'));
+  gatewayEnabled=false;
+  try {
+    assert.equal(await gateway.deliverWaMessage(settings,{id:'test-message',phone:'081234567890',text:'Pesan uji'}),null);
+    assert.equal(requests.length,1);
+  } finally { gatewayEnabled=true; }
+});
 test('marker patch leaves successful delivery at one status read and one send, with no recipient lookups',async t=>{
   const requests=mockGateway(t,()=>Response.json({id:'true_6281234567890@c.us_TEST'}));
-  const result=await gateway.deliverWaMessage(settings,{phone:'081234567890',text:'Pesan uji'});
+  const result=await gateway.deliverWaMessage(settings,{id:'test-message',phone:'081234567890',text:'Pesan uji'});
   assert.equal(result.providerMessageId,'true_6281234567890@c.us_TEST');assert.equal(requests.length,2);
   assert.deepEqual(requests[1].body,{session:'default',chatId:'6281234567890@c.us',text:'Pesan uji'});
 });
 test('nested engine errors become readable while original retry classification stays unchanged',async t=>{
   const requests=mockGateway(t,()=>Response.json({statusCode:500,exception:{message:'No LID for user\ninternal stack',stack:'not for display'}},{status:500}));
-  await assert.rejects(gateway.deliverWaMessage(settings,{phone:'081234567890',text:'Pesan uji'}),error=>{
+  await assert.rejects(gateway.deliverWaMessage(settings,{id:'test-message',phone:'081234567890',text:'Pesan uji'}),error=>{
     assert.equal(error.message,'No LID for user');assert.equal(error.status,500);
     assert.equal(gateway.isTransientWaGatewayError(error),false);return true;
   });
@@ -51,7 +65,7 @@ test('nested engine errors become readable while original retry classification s
 });
 test('unknown HTTP failures are not relabeled as bad phone numbers or resent by the marker patch',async t=>{
   const requests=mockGateway(t,()=>new Response('',{status:500}));
-  await assert.rejects(gateway.deliverWaMessage(settings,{phone:'081234567890',text:'Pesan uji'}),error=>{
+  await assert.rejects(gateway.deliverWaMessage(settings,{id:'test-message',phone:'081234567890',text:'Pesan uji'}),error=>{
     assert.equal(error.message,'HTTP 500');assert.equal(gateway.isTransientWaGatewayError(error),true);return true;
   });
   assert.equal(requests.length,2);

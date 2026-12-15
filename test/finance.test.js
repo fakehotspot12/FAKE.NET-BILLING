@@ -7717,14 +7717,23 @@ test('unified payment gateway callback pays monthly invoice without duplicating 
     updatedAt: '2026-07-01T00:00:00.000Z'
   });
 
-  const first = serverInternals.fulfillPaymentGatewayCallback(data, {
+  const callback = {
     merchant_ref: '000321',
     reference: 'T-GATEWAY-1',
     status: 'PAID',
     total_amount: 102500,
     payment_method: 'BRIVA',
     paid_at: '2026-07-13T04:00:00.000Z'
-  }, {
+  };
+  const offline = structuredClone(data);
+  offline.settings.waGateway.enabled = false;
+  serverInternals.fulfillPaymentGatewayCallback(offline, callback, { username: 'payment-gateway' });
+  assert.equal(offline.invoices[0].status, 'paid');
+  assert.equal(offline.radiusUsers[0].status, 'active');
+  assert.equal(offline.payments.length, 1);
+  assert.deepEqual(offline.waMessages, []);
+  data.settings.waGateway.enabled = true;
+  const first = serverInternals.fulfillPaymentGatewayCallback(data, callback, {
     username: 'payment-gateway',
     name: 'Payment Gateway'
   });
