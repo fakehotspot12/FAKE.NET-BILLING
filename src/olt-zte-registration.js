@@ -244,9 +244,54 @@ async function applyExistingTr069(data,device,actor,input,options={}){
  catch(error){await persist({status:'held',message:error.message,...(error.registrationDiagnostic?{diagnostic:error.registrationDiagnostic}:{})}).catch(()=>{});return job;}
  finally{pnp.invalidate(device);profiles.invalidate(device);busy.delete(device.id);}
 }
+function manualRegistrationReview(device,job){
+ const review=job?.manualRegistrationReview,policy=require('./olt-onu-policy');
+ if(!review||job.automatic!==true||job.address||job.value||!['preparing','relocating','retrying'].includes(job.status)||!validSerial(job.serialNumber)||!/^\d+\/\d+\/\d+$/.test(job.ponKey||'')||review.connection!==connection(device)||policy.get(device,job.serialNumber).services!=='manual')return false;
+ if(review.oldAddress&&(!profiles.address(review.oldAddress)||review.oldAddress.split(':')[0]===job.ponKey||job.relocation&&(job.relocation.oldAddress!==review.oldAddress||job.relocation.destination!==job.ponKey)))return false;
+ return review.revision===policy.registrationRevision(device,job.serialNumber);
+}
+async function releaseStaleManualServices(data,device,job,state,options,persist){
+ const policy=require('./olt-onu-policy');if(policy.get(device,job.serialNumber).services!=='manual')return false;
+ if(options.resumeJobId||options.recoveryJobId&&!manualRegistrationReview(device,job)&&(job.manualRegistrationReview||job.address||job.value||job.diagnostic?.phase!=='manual-policy-review'||job.diagnostic?.submitted!==false))policy.assertAutomation(device,job.serialNumber);
+ const detected=state.newOnus.filter(row=>row.serialNumber===job.serialNumber);
+ if(detected.length!==1||detected[0].ponKey!==job.ponKey||detected[0].ambiguous||state.units.some(row=>row.serialNumber===job.serialNumber))fail('Konfigurasi manual tetap dilindungi: SN belum terbukti sebagai ONU baru.');
+ if(typeof options.releaseManualServices!=='function')fail('Pencatatan pemulihan registrasi ONU belum tersedia.');
+ const revision=policy.registrationRevision(device,job.serialNumber),command='show gpon onu by sn '+job.serialNumber;
+ let review=job,refreshedState=null;
+ const record=async patch=>{review={...review,...patch};await persist(patch);};
+ if(job.automatic)await record({status:'relocating',manualRegistrationReview:{connection:connection(device),revision,...(job.manualRegistrationReview?.oldAddress?{oldAddress:job.manualRegistrationReview.oldAddress}:{})},message:'Memeriksa lokasi ONU dan pengaturan manual sebelumnya'});
+ const lookup=async()=>bySerial(output(recovery.readFailure(await run(data,device,['enable','terminal length 0',command],options),'manual-policy-review'),command),job.serialNumber);
+ let addresses=await lookup();
+ if(addresses.length){
+  if(!job.automatic||addresses.length!==1||addresses[0].split(':')[0]===job.ponKey)fail('Konfigurasi manual tetap dilindungi: SN masih terdaftar di OLT.');
+  if(review.manualRegistrationReview.oldAddress&&review.manualRegistrationReview.oldAddress!==addresses[0])fail('Posisi registrasi lama berubah; pemindahan ditahan.');
+  await record({manualRegistrationReview:{...review.manualRegistrationReview,oldAddress:addresses[0]}});
+  const moved=await require('./olt-zte-onu').relocateOffline(data,device,{id:addresses[0],serialNumber:job.serialNumber},job.ponKey,{...(options.transportOptions||{}),recoveryRetry:Boolean(options.recoveryJobId),relocationBackupDir:options.relocationBackupDir,
+   validateBeforeMutation:async()=>{pnp.check(data,device,(data.users||[]).find(row=>row.id===job.actorId));if(!manualRegistrationReview(device,review))fail('Pengaturan manual berubah; pemindahan ditahan.');await record({});},
+   beforeRelocationDelete:relocation=>record({status:'relocating',relocation,message:'Cadangan tersimpan; memindahkan ONU yang tidak online'})});
+  if(!moved.deleteConfirmed)fail('Penghapusan posisi lama belum terverifikasi');
+  await record({relocation:moved.relocation,message:'Posisi lama sudah dilepas; memeriksa PON tujuan'});
+  addresses=await lookup();
+  if(addresses.length)fail('SN kembali terdaftar; pengaturan manual tetap dilindungi.');
+ }else if(review.manualRegistrationReview?.oldAddress){
+  // A lost delete acknowledgement is recovered by fresh absence, never a blind replay.
+  if(!/^\d{13}-[0-9a-f-]{36}$/.test(review.relocation?.backupId||'')||review.relocation.oldAddress!==review.manualRegistrationReview.oldAddress||review.relocation.destination!==job.ponKey||!['prepared','verified'].includes(review.relocation.status))fail('Cadangan pemindahan sebelumnya belum tersedia.');
+  await record({relocation:{...review.relocation,status:'verified'}});
+ }
+ if(review.manualRegistrationReview?.oldAddress){
+  const fresh=await readState(data,device,job.ponKey,options),rows=fresh.newOnus.filter(row=>row.serialNumber===job.serialNumber);
+  if(rows.length!==1||rows[0].ponKey!==job.ponKey||rows[0].ambiguous||fresh.units.some(row=>row.serialNumber===job.serialNumber))fail('Lokasi ONU berubah setelah pemindahan; periksa ulang.');
+  if((await lookup()).length)fail('SN kembali terdaftar; pengaturan manual tetap dilindungi.');
+  refreshedState=fresh;
+ }
+ const proof={serialNumber:job.serialNumber,ponKey:job.ponKey,connection:connection(device),revision,nativeAbsent:true,checkedAt:Date.now()};
+ await options.releaseManualServices(device,{...review,status:'preparing'},proof);
+ policy.releaseRegistrationServices(device,job.serialNumber,revision);
+ return{state:refreshedState};
+}
 async function processJob(data,device,actor,key,serial,options){
- require('./olt-onu-policy').assertAutomation(device,serial);
  pnp.check(data,device,actor);if(typeof options.persist!=='function')fail('Audit persisten registrasi wajib tersedia');const prior=lastJob(device,key,serial),recovering=Boolean(options.recoveryJobId),history=new Map(jobs(device).filter(row=>row.serialNumber===serial).map(row=>[row.ponKey,row]));
+ if(options.resumeJobId||recovering&&!manualRegistrationReview(device,prior)&&(prior?.manualRegistrationReview||prior?.address||prior?.value||prior?.diagnostic?.phase!=='manual-policy-review'||prior?.diagnostic?.submitted!==false))require('./olt-onu-policy').assertAutomation(device,serial);
  if(recovering&&(!recovery.due(prior)||prior.id!==options.recoveryJobId||prior.actorId!==actor.id))fail('Proses pemulihan telah berubah atau belum waktunya.');
  if(prior&&!recovering&&!(options.manual===true&&prior.status==='held')&&!(options.automatic===true&&options.retryUnsentId===prior.id&&(supersededHistory(history,prior)||(prior.status==='verified'||retryableUnsent(prior))&&Date.now()-Date.parse(prior.updatedAt)>=120000)))fail('SN sudah diproses. Periksa hasil sebelumnya; tidak dikirim ulang otomatis.');if(options.resumeJobId&&prior?.id!==options.resumeJobId)fail('Proses kelanjutan sudah berubah');
  if(busy.has(device.id)||busy.size>=2)fail('OLT sedang digunakan',429);busy.add(device.id);let job=recovering?{...prior,status:'preparing',message:'Memeriksa hasil proses sebelumnya'}:{id:crypto.randomUUID(),ponKey:key,serialNumber:serial,status:'preparing',automatic:options.automatic===true,actorId:actor.id,presetRevision:pnp.presets(device)[key]?.revision,catalogueRevision:require('./olt-zte-catalogue').selectionRevision(device),address:'',message:'Memeriksa prasyarat',...(options.resumeJobId?{address:prior.address,model:prior.model,type:prior.type,value:prior.value}:{})};
@@ -257,7 +302,10 @@ async function processJob(data,device,actor,key,serial,options){
  const phaseOptions={...options,validateBeforeMutation:async()=>{pnp.check(data,device,actor);require('./olt-onu-policy').assertAutomation(device,serial);await persist({});},validateBeforeRetry:()=>persist({message:'Memulihkan koneksi CLI sebelum perintah pertama; belum ada layanan dikirim ulang.'})};
  try{
   if(recovering&&(Date.now()-prior.recovery.firstAt>=recovery.MAX_AGE||prior.presetRevision!==pnp.presets(device)[key]?.revision||prior.catalogueRevision!==require('./olt-zte-catalogue').selectionRevision(device)||!settings(device)[key]?.enabled))fail('Batas waktu, pengaturan PON atau profil pemulihan telah berubah. Periksa ulang ONU.');
-  let{state,raw}=await preparation(data,device,key,options.resumeJobId||recovering?prior:null,options),config=selection(device,state,key,options.manualConfig);await persist({status:'preparing',presetRevision:config.presetRevision,...(config.manualConfig?{manualConfig:config.manualConfig}:{})});
+  let{state,raw}=await preparation(data,device,key,options.resumeJobId||recovering?prior:null,options),config=selection(device,state,key,options.manualConfig);
+  const released=await releaseStaleManualServices(data,device,job,state,options,persist);
+  if(released?.state){state=released.state;config=selection(device,state,key,options.manualConfig);}
+  await persist({status:'preparing',presetRevision:config.presetRevision,...(config.manualConfig?{manualConfig:config.manualConfig}:{})});
   if(config.createType||config.policy.profiles.some(row=>row.action==='create')){await phase(data,device,{phase:'setup',device,state,value:config},phaseOptions);state=await readState(data,device,key,options);config=selection(device,state,key,options.manualConfig);}
   let value,offset=0,configured,recoveredExisting=false,recoveryRaw=null;
   if(recovering){
@@ -348,4 +396,4 @@ async function managementOperation(data,device,actor,operation,{invalidate=true,
  busy.add(device.id);if(readOnly)viewReaders.set(device.id,(viewReaders.get(device.id)||0)+1);
  try{return await operation();}finally{if(readOnly&&(viewReaders.get(device.id)||0)>1)viewReaders.set(device.id,viewReaders.get(device.id)-1);else{viewReaders.delete(device.id);busy.delete(device.id);}if(invalidate)profiles.invalidate(device);}
 }
-module.exports={TYPE,settings,jobs,publicJob,baseCommands,inspect,selection,registerPlan,phaseCommands,authorize,verifyStep,verifyResult,bySerial,unitCommands,serviceProof,prepare,activate,record,executeManual,processJob,tick,readState,applyExistingTr069,connection,discoveryPage,refreshDiscovery,managementOperation,isBusy:id=>busy.has(id),TTL};
+module.exports={TYPE,settings,jobs,publicJob,baseCommands,inspect,selection,registerPlan,phaseCommands,authorize,verifyStep,verifyResult,bySerial,unitCommands,serviceProof,prepare,activate,record,executeManual,processJob,tick,readState,applyExistingTr069,connection,manualRegistrationReview,discoveryPage,refreshDiscovery,managementOperation,isBusy:id=>busy.has(id),TTL};

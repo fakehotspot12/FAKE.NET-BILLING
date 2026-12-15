@@ -17345,6 +17345,9 @@ async function runWaGatewaySender(reason = 'interval', options = {}) {
     let data = await loadStore();
     let settings = data.settings?.waGateway || {};
     let provider = normalizeWaProvider(settings.provider || 'waha');
+    if (settings.enabled && provider === 'waha') {
+      await waGatewayRecovery.observe({ ...settings, baseUrl: wahaBaseUrl(settings) });
+    }
     if((data.waMessages||[]).some(message=>message.type==='oltTicket'&&message.status==='queued')){
       const normalized=await mutate(store=>oltTicketing.normalizeQueuedTicketMessages(store),{collections:['waMessages'],includeCore:true,shouldPersist:result=>result.changed});
       if(normalized.result.changed)data=normalized.data;
@@ -20206,12 +20209,31 @@ function startOltManagementCleanup(){
   },onError:error=>console.error('Otomasi ONU ditahan: '+error.message),intervalMs:10000,minimumMs:3000});
   oltManagementCleanupController.start();
 }
+async function releaseOltRegistrationManualServices(device,job,proof){
+  const registration=require('./olt-zte-registration'),pnp=require('./olt-zte-pnp'),policy=require('./olt-onu-policy');
+  const checkProof=()=>{if(!proof||proof.nativeAbsent!==true||proof.serialNumber!==job.serialNumber||proof.ponKey!==job.ponKey||proof.connection!==registration.connection(device)||!Number.isFinite(proof.checkedAt)||Date.now()-proof.checkedAt<0||Date.now()-proof.checkedAt>30000||job.status!=='preparing'||job.address)throw Error('Bukti registrasi ulang ONU sudah berubah.');};
+  checkProof();
+  const {result}=await mutate(store=>{
+    checkProof();
+    const current=oltMonitor.deviceRows(store).find(row=>row.id===device.id),actor=(store.users||[]).find(row=>row.id===job.actorId);
+    if(!current||pnp.signature(current)!==pnp.signature(device)||!pnp.canManage(store,current,actor)||pnp.presets(current)[job.ponKey]?.revision!==job.presetRevision||require('./olt-zte-catalogue').selectionRevision(current)!==job.catalogueRevision)throw Error('Izin atau profil OLT berubah; registrasi ulang ditahan.');
+    if((registration.settings(current)[job.ponKey]?.enabled===true)!==(job.automatic===true))throw Error('Mode registrasi PON sudah berubah.');
+    if(job.manualRegistrationReview?.oldAddress){
+      const saved=registration.jobs(current).find(row=>row.id===job.id&&row.serialNumber===job.serialNumber&&row.ponKey===job.ponKey&&row.actorId===job.actorId);
+      if(!registration.manualRegistrationReview(current,saved)||saved.status!=='relocating'||saved.relocation?.status!=='verified'||saved.relocation.backupId!==job.relocation?.backupId||saved.manualRegistrationReview.revision!==proof.revision)throw Error('Audit pemindahan ONU belum terverifikasi.');
+    }
+    const value=policy.releaseRegistrationServices(current,job.serialNumber,proof.revision);
+    addActivity(store,'monitoring','Penanda layanan manual lama dilepas untuk registrasi ulang ONU',{action:'olt-registration-manual-policy-release',oltId:device.id,userId:actor.id,serialNumber:job.serialNumber,ponKey:job.ponKey,jobId:job.id,services:value.services});
+    return {services:value.services};
+  },{collections:['activity'],includeCore:true});
+  return result;
+}
 async function persistOltRegistration(device,job){
   await mutate(store=>{const registration=require('./olt-zte-registration'),current=oltMonitor.deviceRows(store).find(row=>row.id===device.id),actor=(store.users||[]).find(row=>row.id===job.actorId),pnp=require('./olt-zte-pnp');
     const previous=current&&registration.jobs(current).find(row=>row.id===job.id&&row.actorId===job.actorId&&row.serialNumber===job.serialNumber&&row.ponKey===job.ponKey),terminalHold=job.status==='held'&&Boolean(previous);
     if(!current||registration.connection(current)!==registration.connection(device)||!terminalHold&&(pnp.signature(current)!==pnp.signature(device)||!pnp.canManage(store,current,actor)||job.presetRevision&&pnp.presets(current)[job.ponKey]?.revision!==job.presetRevision||job.catalogueRevision&&require('./olt-zte-catalogue').selectionRevision(current)!==job.catalogueRevision))throw Error('Izin, preset atau katalog OLT berubah; registrasi ditahan');
     if(job.automatic&&job.status!=='held'&&registration.settings(current)[job.ponKey]?.enabled!==true)throw Error('Registrasi otomatis dinonaktifkan; proses lanjutan ditahan');
-    if(job.automatic&&job.status!=='held')require('./olt-onu-policy').assertAutomation(current,job.serialNumber);
+    if(job.automatic&&job.status!=='held'&&!(['relocating','retrying'].includes(job.status)&&registration.manualRegistrationReview(current,job)))require('./olt-onu-policy').assertAutomation(current,job.serialNumber);
     if(job.automatic===false&&job.status!=='held'&&registration.settings(current)[job.ponKey]?.enabled===true)throw Error('PON beralih otomatis; registrasi manual ditahan');
     if(terminalHold)job={...previous,status:'held',message:job.message,diagnostic:job.diagnostic||previous.diagnostic,...(previous.recovery?{recovery:{...previous.recovery,pending:false}}:{})};
     registration.record(current,job);require('./olt-zte-huawei-iphost').registered(current,job,actor);require('./olt-zte-new-management').registered(current,job,actor);addActivity(store,'monitoring',job.message||'Proses registrasi ONU',{action:'olt-onu-registration',oltId:device.id,userId:actor?.id||job.actorId,jobId:job.id,serialNumber:job.serialNumber,ponKey:job.ponKey,status:job.status});
@@ -20222,7 +20244,7 @@ function startOltRegistration(){
   startOltManagementCleanup();
   const enabled=data=>(data.oltDevices||[]).some(device=>Object.values(require('./olt-zte-registration').settings(device)).some(row=>row.enabled&&(!MIGRATION_MODE||row.devAllowed)));
   if(!enabled(peekStore()||{}))return;
-  if(!oltRegistrationController)oltRegistrationController=require('./olt-registration-scheduler').create({load:loadStore,enabled:data=>{const active=enabled(data);if(!active){oltRegistrationEvents?.stop();oltRegistrationEvents=null;}return active;},tick:(data,options)=>require('./olt-zte-registration').tick(data,{...options,persist:persistOltRegistration}),onError:error=>console.error('Registrasi ONU ditahan: '+error.message)});
+  if(!oltRegistrationController)oltRegistrationController=require('./olt-registration-scheduler').create({load:loadStore,enabled:data=>{const active=enabled(data);if(!active){oltRegistrationEvents?.stop();oltRegistrationEvents=null;}return active;},tick:(data,options)=>require('./olt-zte-registration').tick(data,{...options,releaseManualServices:releaseOltRegistrationManualServices,persist:persistOltRegistration}),onError:error=>console.error('Registrasi ONU ditahan: '+error.message)});
   oltRegistrationController.start();
   if(!oltRegistrationEvents){oltRegistrationEvents=require('./olt-events').create({load:loadStore,wake:id=>{startOltRegistration();return oltRegistrationController?.wake(id)||false;},onError:error=>console.error(error.message)});void oltRegistrationEvents.start();}
 }
@@ -21626,11 +21648,15 @@ async function handleApi(req, res, url) {
   if (method === 'GET' && pathname === '/api/public/wifiku/settings') {
     const data = await requestStore(req);
     const settings = wifiKuSettings(data);
+    const speedtestAccess = wifiKuSpeedtest.access(wifiKuSpeedtest.clientAddress(req));
     sendJson(res, 200, {
       ok: true,
       settings: {
         enabled: settings.enabled,
-        speedtestEnabled: settings.speedtestEnabled,
+        speedtestEnabled: settings.speedtestEnabled && speedtestAccess.enabled,
+        speedtestLocalUrl: speedtestAccess.localUrl || '',
+        speedtestInline: speedtestAccess.inline === true,
+        speedtestNetworkRestricted: speedtestAccess.restricted,
         requireOtp: settings.requireOtp,
         publicPath: settings.publicPath,
         otpTtlMinutes: settings.otpTtlMinutes,
@@ -21844,7 +21870,17 @@ async function handleApi(req, res, url) {
       sendJson(res, 403, { error: 'Speedtest belum diaktifkan.', code: 'SPEEDTEST_DISABLED' });
       return;
     }
+    const speedtestAccess = wifiKuSpeedtest.access(wifiKuSpeedtest.clientAddress(req));
+    if (!speedtestAccess.enabled) {
+      sendJson(res, 403, { error: 'Tes hanya tersedia melalui jaringan lokal.', code: 'SPEEDTEST_NETWORK_DENIED' });
+      return;
+    }
     try {
+      if (speedtestAccess.localUrl) {
+        const inline = url.searchParams.get('inline') === '1';
+        sendJson(res, 200, { ok: true, server: 'billing', localUrl: speedtestAccess.localUrl, mode: inline ? 'inline' : 'popup', ticket: wifiKuSpeedtest.launch(context.customer.id, Date.now(), wifiKuSpeedtest.clientAddress(req), inline ? requestOrigin(req) : '') });
+        return;
+      }
       const ticket = wifiKuSpeedtest.issue(context.customer.id);
       res.setHeader('Set-Cookie', wifiKuSpeedtest.cookie(ticket, requestIsHttps(req)));
       sendJson(res, 200, { ok: true, server: 'billing', businessName: context.data.settings?.businessName || 'Internet' });
@@ -21870,7 +21906,8 @@ async function handleApi(req, res, url) {
   if (method === 'GET' && pathname === '/api/public/wifiku/me') {
     const authContext = await requireWifiKuSession(req, res);
     if (!authContext) return;
-    sendJson(res, 200, await wifiKuPortalPayload(authContext.data, authContext.customer, url.searchParams.get('period') || currentPeriod()));
+    const portal = await wifiKuPortalPayload(authContext.data, authContext.customer, url.searchParams.get('period') || currentPeriod());
+    sendJson(res, 200, { ...portal, speedtestAccess: wifiKuSpeedtest.access(wifiKuSpeedtest.clientAddress(req)) });
     return;
   }
   const customerTicketRoute=pathname.match(/^\/api\/public\/wifiku\/tickets(?:\/([a-f0-9-]{36})(?:\/(messages|read|photos)(?:\/([a-f0-9-]{36}))?)?)?$/i);
@@ -24421,7 +24458,7 @@ async function handleApi(req, res, url) {
     const registration=require('./olt-zte-registration'),pnp=require('./olt-zte-pnp'),device=require('./olt-reboot').scopedDevices(context.data,context.user).find(row=>row.id===oltZteRegistration[1]&&row.vendor==='zte');if(!device){notFound(res);return;}
     try{
       if(method==='GET'){sendJson(res,200,{automation:registration.settings(device),vlanSync:require('./olt-zte-vlan-sync').summary(device),jobs:registration.jobs(device).map(registration.publicJob),events:oltRegistrationEvents?.status(device.id)||{listening:false,configured:false}});return;}
-      const input=await readBody(req,4096),options={explicitDevAccess:MIGRATION_MODE};
+      const input=await readBody(req,4096),options={explicitDevAccess:MIGRATION_MODE,releaseManualServices:releaseOltRegistrationManualServices};
       if(input.action==='prepare'){sendJson(res,200,await registration.prepare(context.data,device,context.user,input,options));return;}
       if(input.action==='activate'){
         const snapshot=await oltMonitor.snapshotFor(device);

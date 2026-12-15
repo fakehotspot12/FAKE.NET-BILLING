@@ -86,3 +86,43 @@ for(const online of [false,true])test('returning to a former PON supersedes its 
  assert.equal((await reg.tick(f.data,{...f.options,persist:async(device,job)=>reg.record(device,job)})).processed,1);
  assert.equal(reg.jobs(f.device).at(-1).status,online?'held':'verified');assert.deepEqual(f.counts(),online?{deletes:0,registrations:0}:{deletes:1,registrations:1});
 });
+
+for(const acs of ['inherit','manual','disabled'])test('legacy manual SmartOLT services relocate only after encrypted backup and keep ACS policy '+acs,async t=>{
+ const f=await moved(t),policy=require('../src/olt-onu-policy');
+ policy.save(f.device,f.serial,{services:'manual',acs,...(acs==='manual'?{acsUrl:'http://192.0.2.40:7547/'}:{})});
+ const before=policy.get(f.device,f.serial),unrelated=structuredClone(f.data.customers);let releases=0;
+ const job=await reg.processJob(f.data,f.device,f.actor,key,f.serial,{...f.options,automatic:true,releaseManualServices:async(device,item,proof)=>{
+  releases++;assert.equal(f.oldModel.present,false);assert.equal(f.model.registered,false);
+  assert.equal(item.relocation.status,'verified');assert.equal(item.relocation.oldAddress,old);
+  assert.equal(item.status,'preparing');assert.equal(proof.revision,policy.registrationRevision(device,f.serial));
+  assert(f.persisted.some(row=>row.relocation?.status==='prepared'));
+  assert.equal((await fs.readdir(f.directory)).length,1);
+ }});
+ assert.equal(job.status,'verified',job.message);assert.equal(releases,1);
+ assert.deepEqual(f.counts(),{deletes:1,registrations:1});assert.equal(f.oldModel.otherSn,other);
+ assert.equal(policy.get(f.device,f.serial).services,'inherit');
+ assert.equal(policy.get(f.device,f.serial).acs,before.acs);assert.equal(policy.get(f.device,f.serial).acsUrl,before.acsUrl);
+ assert.deepEqual(f.data.customers,unrelated);assert.deepEqual(f.model.onu.services.map(row=>row.vlan),[100,101,102]);
+ assert(!JSON.stringify(reg.publicJob(job)).includes('manualRegistrationReview'));
+ assert(!JSON.stringify(reg.publicJob(job)).includes(job.relocation.backupId));
+});
+for(const scenario of ['online','became-online','backup-failure','permission-changed','moved-again','other-changed-before','wrong-serial'])test('manual SmartOLT relocation protects '+scenario,async t=>{
+ const f=await moved(t,scenario),policy=require('../src/olt-onu-policy');policy.save(f.device,f.serial,{services:'manual',acs:'disabled'});
+ const job=await reg.processJob(f.data,f.device,f.actor,key,f.serial,{...f.options,automatic:true,releaseManualServices:async()=>{throw Error('Must not release');}});
+ assert.equal(job.status,'held');assert.deepEqual(f.counts(),{deletes:0,registrations:0});assert.equal(policy.get(f.device,f.serial).services,'manual');
+});
+test('a manual policy changed after backup blocks the delete before any native mutation',async t=>{
+ const f=await moved(t),policy=require('../src/olt-onu-policy');policy.save(f.device,f.serial,{services:'manual'});
+ const original=f.options.persist;
+ const job=await reg.processJob(f.data,f.device,f.actor,key,f.serial,{...f.options,automatic:true,releaseManualServices:async()=>{throw Error('Must not release');},persist:async item=>{
+  await original(item);if(item.relocation?.status==='prepared')policy.save(f.device,f.serial,{acs:'disabled'});
+ }});
+ assert.equal(job.status,'held');assert.deepEqual(f.counts(),{deletes:0,registrations:0});assert.equal(policy.get(f.device,f.serial).acs,'disabled');
+});
+test('manual authorization and missing durable callback cannot delete a legacy registration',async t=>{
+ for(const automatic of [false,true]){
+  const f=await moved(t),policy=require('../src/olt-onu-policy');policy.save(f.device,f.serial,{services:'manual'});
+  const job=await reg.processJob(f.data,f.device,f.actor,key,f.serial,{...f.options,automatic,...(!automatic?{releaseManualServices:async()=>{throw Error('Must not release');}}:{})});
+  assert.equal(job.status,'held');assert.deepEqual(f.counts(),{deletes:0,registrations:0});assert.deepEqual(await fs.readdir(f.directory),[]);
+ }
+});

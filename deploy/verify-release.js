@@ -20,7 +20,9 @@ function releaseFiles(root) {
 async function verifyRelease(root, options = {}) {
   const files = releaseFiles(root);
   const requiredPortalFiles = [
-    'src/public-portal-policy.js', 'src/wifiku-speedtest.js',
+    'src/public-portal-policy.js', 'src/wifiku-speedtest.js', 'src/wifiku-speedtest-network.js',
+    'public/wifiku-local-speedtest.html', 'public/wifiku-local-speedtest.js',
+    'deploy/whatsapp/prepare.js', 'deploy/whatsapp/login-qr-patch.json',
     'public/wifiku-theme.js', 'public/wifiku-speedtest.js',
     'public/vendor/cloudflare-speedtest-1.17.0.js', 'public/vendor/cloudflare-speedtest-LICENSE.txt'
   ];

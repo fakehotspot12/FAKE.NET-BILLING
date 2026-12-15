@@ -40,7 +40,48 @@ async function loadHousePhoto(customer) {
 
 const byId = (id) => document.getElementById(id);
 let wifiSection = 'settings', speedtestController = null, speedtestLoading = null;
+let speedtestAccessRefresh = null, speedtestAccessAbort = null, speedtestAccessCheckedAt = 0, speedtestAccessRevision = 0;
+let speedtestNetworkType = navigator.connection?.type || '';
 function stopSpeedtest() { speedtestController?.stop(); }
+function applySpeedtestAccess(value) {
+  if (!value || typeof value.enabled !== 'boolean') return;
+  state.settings.speedtestEnabled = value.enabled === true;
+  state.settings.speedtestLocalUrl = value.enabled === true && typeof value.localUrl === 'string' ? value.localUrl : '';
+  state.settings.speedtestInline = value.enabled === true && value.inline === true;
+  if (value.enabled !== true) state.settings.speedtestEndpoints = {};
+  else if (value.endpoints && typeof value.endpoints === 'object') state.settings.speedtestEndpoints = value.endpoints;
+  if (typeof value.restricted === 'boolean') state.settings.speedtestNetworkRestricted = value.restricted;
+  byId('wifiSpeedTab').hidden = state.settings.speedtestEnabled !== true;
+  byId('wifiSpeedTab').parentElement.classList.toggle('is-single', state.settings.speedtestEnabled !== true);
+  if (state.settings.speedtestEnabled !== true) { stopSpeedtest(); void setWifiSection('settings'); }
+  else speedtestController?.refreshBrand();
+}
+function refreshSpeedtestAccess(force = false) {
+  if (!state.settings.speedtestNetworkRestricted || !state.token || document.hidden) return;
+  if (!force && (speedtestAccessRefresh || Date.now() - speedtestAccessCheckedAt < 2000)) return speedtestAccessRefresh;
+  speedtestAccessAbort?.abort();
+  const controller = new AbortController(), own = ++speedtestAccessRevision, token = state.token;
+  speedtestAccessAbort = controller; const timer = setTimeout(() => controller.abort(), 6000);
+  const job = fetch('/speedtest/access', { cache: 'no-store', credentials: 'same-origin', signal: controller.signal })
+    .then(response => { if (!response.ok) throw Error('network'); return response.json(); })
+    .then(value => { if (own === speedtestAccessRevision && state.token === token) { speedtestAccessCheckedAt = Date.now(); applySpeedtestAccess(value); } })
+    .catch(() => { if (own === speedtestAccessRevision && state.token === token) applySpeedtestAccess({ enabled: false }); })
+    .finally(() => { clearTimeout(timer); if (speedtestAccessRefresh === job) speedtestAccessRefresh = null; });
+  speedtestAccessRefresh = job; return job;
+}
+function speedtestNetworkChanged(event) {
+  if (!state.settings.speedtestNetworkRestricted) return;
+  const nextType = navigator.connection?.type || '';
+  const changed = Boolean(speedtestNetworkType && nextType && speedtestNetworkType !== nextType) || event?.type === 'online';
+  speedtestNetworkType = nextType;
+  if (changed) applySpeedtestAccess({ enabled: false });
+  void refreshSpeedtestAccess(changed);
+}
+window.addEventListener('online', speedtestNetworkChanged);
+window.addEventListener('offline', () => { if (state.settings.speedtestNetworkRestricted) { speedtestAccessRevision++; speedtestAccessAbort?.abort(); applySpeedtestAccess({ enabled: false }); } });
+window.addEventListener('focus', () => { void refreshSpeedtestAccess(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) void refreshSpeedtestAccess(); });
+navigator.connection?.addEventListener('change', speedtestNetworkChanged);
 async function setWifiSection(section = 'settings') {
   wifiSection = section === 'speed' && state.settings.speedtestEnabled === true ? 'speed' : 'settings';
   for (const button of document.querySelectorAll('[data-wifi-section]')) {
@@ -51,11 +92,12 @@ async function setWifiSection(section = 'settings') {
   byId('wifiSpeedPanel').hidden = wifiSection !== 'speed';
   if (wifiSection !== 'speed') { stopSpeedtest(); return; }
   if (!state.token) return;
+  void refreshSpeedtestAccess();
   const token = state.token;
   try {
     if (!window.FakenetWifiSpeedtest) {
       if (!speedtestLoading) speedtestLoading = new Promise((resolve, reject) => {
-        const script = document.createElement('script'); script.src = '/wifiku-speedtest.js?ui=speedtest-setting-20261204';
+        const script = document.createElement('script'); script.src = '/wifiku-speedtest.js?ui=speedtest-inline-20261206';
         script.onload = () => window.FakenetWifiSpeedtest ? resolve() : reject(Error('Tes kecepatan belum tersedia.'));
         script.onerror = () => { script.remove(); reject(Error('Tes kecepatan belum dapat dimuat.')); };
         document.head.appendChild(script);
@@ -64,9 +106,12 @@ async function setWifiSection(section = 'settings') {
     }
     if (state.token !== token || wifiSection !== 'speed' || state.activePanel !== 'wifi') return;
     speedtestController ||= window.FakenetWifiSpeedtest.mount({
-      root: byId('wifiSpeedPanel'), authorize: (options) => api('/api/public/wifiku/speedtest', options),
+      root: byId('wifiSpeedPanel'), authorize: ({ inline = false, ...options }) => api('/api/public/wifiku/speedtest' + (inline ? '?inline=1' : ''), options).catch(error => { if (error.code === 'SPEEDTEST_NETWORK_DENIED') applySpeedtestAccess({ enabled: false }); throw error; }),
+      localUrl: () => state.settings.speedtestLocalUrl || '',
+      inlineEnabled: () => state.settings.speedtestInline === true && new URLSearchParams(location.search).get('speedtest-inline') === '1',
       identity: () => String(state.portal?.customer?.id || ''),
       business: () => state.settings.businessName || 'Internet',
+      endpoints: () => state.settings.speedtestEndpoints || {},
       active: () => Boolean(state.token) && state.settings.speedtestEnabled === true && !byId('portalView').hidden && state.activePanel === 'wifi' && wifiSection === 'speed'
     });
     speedtestController.show();
@@ -130,7 +175,7 @@ async function api(path, options = {}) {
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const error=new Error(payload.error || 'Request gagal');error.status=response.status;error.retryAfter=Number(response.headers.get('retry-after')||payload.retryAfter)||0;throw error;
+    const error=new Error(payload.error || 'Request gagal');error.status=response.status;error.code=payload.code;error.retryAfter=Number(response.headers.get('retry-after')||payload.retryAfter)||0;throw error;
   }
   return payload;
   } finally { clearTimeout(timer); options.signal?.removeEventListener('abort', cancel); }
@@ -772,6 +817,7 @@ function renderBillingSummary(billing = {}) {
 
 function renderPortal(payload) {
   state.portal = payload;
+  if (payload.speedtestAccess) applySpeedtestAccess(payload.speedtestAccess);
   const customer = payload.customer || {};
   const usage = payload.usage || {};
   const device = payload.device || {};
@@ -886,7 +932,7 @@ async function loadSettings() {
   if (state.settings.speedtestEnabled !== true) await setWifiSection('settings');
   byId('wifiSpeedBusiness').textContent = state.settings.businessName || 'Internet';
   byId('wifiSpeedOriginName').textContent = state.settings.businessName || 'Internet';
-  byId('wifiSpeedBillingServerName').textContent = state.settings.businessName || 'Server Billing';
+  byId('wifiSpeedBillingServerName').textContent = state.settings.businessName || 'Internet';
   byId('brandName').textContent = state.settings.businessName || 'WifiKu';
   byId('brandLogo').src = state.settings.logoUrl || '/fakenet-logo.png';
   document.title = `${state.settings.businessName || 'WifiKu'} - WifiKu`;
@@ -1021,6 +1067,7 @@ byId('accountButton').addEventListener('click', () => {
 });
 
 function logoutWifiku() {
+  speedtestAccessRevision++; speedtestAccessAbort?.abort();
   const token = state.token;
   state.token = '';
   state.portal = null; state.clientDevice = null; state.challengeId = '';

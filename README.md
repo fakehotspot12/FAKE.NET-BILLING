@@ -1746,6 +1746,16 @@ Service GenieACS bawaan berikut hanya ada dan ikut dikelola jika install dilakuk
 
 Worker BullMQ Whatsapp berjalan di dalam `fakenet-billing.service`. Billing Setting tetap menentukan kapan invoice, reminder, isolir, aktivasi, dan notifikasi dibuat. Menu Whatsapp Gateway mengendalikan enable gateway dan template. Kecepatan kirim otomatis: pesan transaksi seperti pembayaran/voucher diprioritaskan cepat, sedangkan broadcast dan postpaid billing cycle dikirim bertahap dengan jeda aman. WAHA berfungsi sebagai pengirim, sedangkan BullMQ menyimpan jadwal dan retry di Redis dengan concurrency satu.
 
+Jika gateway terputus, gunakan **Hubungkan Ulang** di panel Whatsapp Gateway.
+Panel tetap menyediakan tombol tersebut ketika status belum selesai dimuat.
+Pemulihan otomatis hanya memeriksa gateway lokal yang diaktifkan, memakai jeda
+dan satu proses pemulihan bersama. Sesi, nomor tertaut dan antrean tidak dihapus.
+Saat WhatsApp meminta penautan ulang, lakukan pemindaian QR dari panel.
+Installer/updater menyiapkan penyesuaian halaman login pada versi engine yang
+sudah diuji, tanpa mengganti image kustom yang sudah kompatibel. Jika versi
+engine belum dikenal, persiapan berhenti dengan pesan yang jelas; jangan hapus
+folder sesi sebagai langkah pemulihan.
+
 BullMQ membantu menjaga urutan, retry, dan laju pengiriman. BullMQ maupun WAHA tidak menjamin akun WhatsApp bebas pembatasan; gunakan nomor yang memiliki persetujuan penerima, hindari pesan berulang, dan pertahankan jeda serta jam kirim yang wajar.
 
 ## Verifikasi Login Opsional

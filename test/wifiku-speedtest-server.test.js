@@ -4,7 +4,7 @@ const speed=require('../src/wifiku-speedtest'),key=crypto.randomBytes(32);
 const token=(data={})=>speed.__test.sign({scope:'speedtest',nonce:crypto.randomBytes(12).toString('hex'),exp:Date.now()+80000,...data},key);
 function isolatedAuthority(bytes) {
  const fs=require('node:fs'),vm=require('node:vm'),mod={exports:{}};
- vm.runInNewContext(fs.readFileSync(require.resolve('../src/wifiku-speedtest'),'utf8'),{require:name=>name==='node:fs'?{readFileSync:file=>file.endsWith('.enabled')?'1':bytes}:require(name),module:mod,__dirname:__dirname,Buffer,Map,setTimeout,clearTimeout},{filename:'speedtest-authority-test.js'});
+ vm.runInNewContext(fs.readFileSync(require.resolve('../src/wifiku-speedtest'),'utf8'),{require:name=>name==='node:fs'?{readFileSync:file=>file.endsWith('.enabled')?'1':bytes}:name==='./wifiku-speedtest-network'?require('../src/wifiku-speedtest-network'):require(name),module:mod,__dirname:__dirname,Buffer,Map,setTimeout,clearTimeout},{filename:'speedtest-authority-test.js'});
  return mod.exports;
 }
 test('the shared runtime switch is disabled on missing/corrupt state and updates other workers atomically',()=>{
@@ -12,7 +12,7 @@ test('the shared runtime switch is disabled on missing/corrupt state and updates
   readFileSync(file){if(!files.has(file))throw Object.assign(Error('missing'),{code:'ENOENT'});return files.get(file);},mkdirSync(){},
   writeFileSync(file,value,options){assert.equal(options.mode,0o600);files.set(file,String(value));},renameSync(from,to){files.set(to,files.get(from));files.delete(from);},unlinkSync(file){files.delete(file);}
  };
- const load=()=>{const mod={exports:{}};vm.runInNewContext(source,{require:name=>name==='node:fs'?mock:require(name),module:mod,__dirname:__dirname,process:{pid:7},Buffer,Map,setTimeout,clearTimeout});return mod.exports;};
+ const load=()=>{const mod={exports:{}};vm.runInNewContext(source,{require:name=>name==='node:fs'?mock:name==='./wifiku-speedtest-network'?require('../src/wifiku-speedtest-network'):require(name),module:mod,__dirname:__dirname,process:{pid:7},Buffer,Map,setTimeout,clearTimeout});return mod.exports;};
  const main=load(),worker=load();assert.equal(main.enabled(),false);main.setEnabled(true);assert.equal(worker.enabled(),true);main.setEnabled(false);assert.equal(worker.enabled(),false);
  const file=[...files.keys()][0];files.set(file,'true');assert.equal(worker.enabled(),false);assert.throws(()=>worker.issue('customer'),error=>error.status===403&&error.code==='SPEEDTEST_DISABLED');
 });
@@ -23,6 +23,25 @@ test('disabling the feature rejects an otherwise valid measurement permit',async
 });
 test('an invalid private key always fails closed, including repeated calls',()=>{
  for(const length of[0,1,31,33]){const authority=isolatedAuthority(Buffer.alloc(length));assert.throws(()=>authority.issue('test'),/Kunci/);assert.throws(()=>authority.issue('test'),/Kunci/);}
+});
+test('endpoint IP discovery deduplicates clients, caches five minutes and refreshes changed WAN IP',async()=>{
+ let clock=1000,calls=0,ip='203.0.113.27',release;
+ const gate=new Promise(resolve=>{release=resolve;}),resolve=speed.__test.createEndpointResolver({now:()=>clock,request:async(url,options)=>{calls++;assert.equal(options.redirect,'error');assert.equal(new URL(url).hostname,'api.ipify.org');await gate;return new Response(JSON.stringify({ip}));}});
+ const pending=Array.from({length:50},()=>resolve());assert.equal(calls,1);release();assert.deepEqual(await Promise.all(pending),Array(50).fill(ip));
+ for(let i=0;i<100;i++)assert.equal(await resolve(),ip);assert.equal(calls,1);
+ clock+=300001;ip='203.0.113.28';assert.equal(await resolve(),ip);assert.equal(calls,2);
+});
+test('endpoint discovery falls back safely and never returns a stale or private server IP',async()=>{
+ let clock=1000,calls=0,mode='fallback';
+ const resolve=speed.__test.createEndpointResolver({now:()=>clock,request:async(url)=>{calls++;if(mode==='offline')throw Error('offline');if(url.includes('ipify'))return new Response('{"ip":"192.168.1.1"}');return new Response('ip=203.0.113.55\n');}});
+ assert.equal(await resolve(),'203.0.113.55');assert.equal(calls,2);
+ clock+=300001;mode='offline';assert.equal(await resolve(),'');assert.equal(calls,4);
+ assert.equal(await resolve(),'');assert.equal(calls,4);clock+=60001;await resolve();assert.equal(calls,6);
+});
+test('endpoint discovery rejects HTML, oversized data, injected values, loopback and CGNAT addresses',async()=>{
+ for(const body of ['<html>error</html>','x'.repeat(2049),'{"ip":"127.0.0.1"}','{"ip":"100.64.1.1"}','{"ip":"203.0.113.1<script>"}']){
+  let calls=0;const resolve=speed.__test.createEndpointResolver({request:async()=>{calls++;return new Response(body);}});assert.equal(await resolve(),'');assert.equal(calls,2);
+ }
 });
 test('server cooldown is customer scoped and reports the remaining retry interval',()=>{
  const authority=isolatedAuthority(crypto.randomBytes(32)),now=Date.now();assert(authority.issue('one',now));assert(authority.issue('two',now));

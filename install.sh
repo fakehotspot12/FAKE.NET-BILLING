@@ -1217,6 +1217,7 @@ install_systemd() {
   systemctl daemon-reload
   init_postgres_cluster
   start_systemd_base_units
+  node "$APP_DIR/deploy/whatsapp/prepare.js" /etc/fakenet-billing-waha.env
   if [ "${INSTALL_GENIEACS:-1}" != "0" ] && [ -f "$GENIEACS_ENV_FILE" ]; then
     prepare_genieacs_runtime
     ensure_genieacs_mongodb_image

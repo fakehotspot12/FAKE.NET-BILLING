@@ -24769,9 +24769,6 @@ function wahaProfile(status = {}, session = '') {
 }
 
 function wahaStatusCard(result = {}) {
-  if (result.loading) {
-    return '<div class="wa-gateway-status-loading">Memuat status gateway...</div>';
-  }
   const recoveryRunning = result.recovery?.running === true;
   const connectAction = `<button class="button compact" id="wahaQrAction" type="button" ${recoveryRunning ? 'disabled aria-busy="true"' : ''}>${recoveryRunning ? 'Menghubungkan...' : 'Hubungkan Ulang'}</button>`;
   if (result.error) {
@@ -24785,7 +24782,9 @@ function wahaStatusCard(result = {}) {
       <div class="muted clamp-2">${escapeHtml(result.error)}</div>
     `;
   }
-  const profile = wahaProfile(result.status || {}, result.session || '');
+  const profile = result.loading
+    ? { status: 'Memeriksa...', online: false, jid: '-', name: '-' }
+    : wahaProfile(result.status || {}, result.session || '');
   return `
     <div class="wa-gateway-status-grid">
       <div class="wa-gateway-status-field"><span>Status</span><strong class="${profile.online ? 'positive' : 'negative'}">${escapeHtml(profile.status)}</strong></div>
@@ -25134,11 +25133,12 @@ async function renderWaGateway() {
     const statusPanel = document.getElementById('wahaHeaderStatus');
     if (!statusPanel || selected !== 'waha') return;
     if (wahaStatusLoaded && !force) return;
+    const initialLoad = !wahaStatusLoaded;
     wahaStatusLoaded = true;
     statusPanel.hidden = false;
-    statusPanel.innerHTML = wahaStatusCard({ loading: true });
+    if (initialLoad) statusPanel.innerHTML = wahaStatusCard({ loading: true });
     try {
-      const result = await api('/api/wa-gateway/waha/status');
+      const result = await api('/api/wa-gateway/waha/status', { timeoutMs: 8000 });
       if (normalizeWaProviderValue(document.getElementById('waGatewayProvider')?.value || selectedProvider) !== 'waha') return;
       statusPanel.innerHTML = wahaStatusCard(result);
     } catch (error) {
@@ -25307,6 +25307,7 @@ async function renderWaGateway() {
   }, renderWaGateway, 10);
   updateWaMessageBatchActions();
   bindWaConnectionActions(() => loadWahaStatus({ force: true }));
+  watchWaGatewayStatus(() => loadWahaStatus({ force: true }));
 }
 
 async function renderWaGatewayRecovery() {
@@ -25327,7 +25328,29 @@ async function renderWaGatewayRecovery() {
     }
   };
   bindWaConnectionActions(refreshStatus);
+  watchWaGatewayStatus(refreshStatus);
   await refreshStatus();
+}
+
+function watchWaGatewayStatus(refreshStatus) {
+  const panel = document.getElementById('wahaHeaderStatus');
+  if (!panel) return;
+  let busy = false;
+  const refresh = async () => {
+    if (!panel.isConnected) { stop(); return; }
+    if (document.hidden || busy || panel.querySelector('[aria-busy="true"]')) return;
+    busy = true;
+    try { await refreshStatus(); } finally { busy = false; }
+  };
+  const visibility = () => { if (!document.hidden) refresh(); };
+  const timer = setInterval(refresh, 15000);
+  const stop = () => {
+    clearInterval(timer);
+    document.removeEventListener('visibilitychange', visibility);
+    window.removeEventListener('focus', refresh);
+  };
+  document.addEventListener('visibilitychange', visibility);
+  window.addEventListener('focus', refresh);
 }
 
 function bindWaConnectionActions(refreshStatus) {

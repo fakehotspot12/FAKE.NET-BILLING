@@ -52,6 +52,21 @@ for(const fields of[{oldPhase:'working',oldListed:'OffLine'},{oldPhase:'unknown'
 for(const after of[false,true])test('lost delete acknowledgement resumes from live SN state without duplicate old deletion '+after,async t=>{
  const f=await fixture(t,{relocation:true});f.control.cut={command:'no onu 7',after};const first=await f.run();assert.equal(first.status,'retrying',first.message);assert.equal(reg.isBusy(f.device.id),false);const result=await f.retry();assert.equal(result.status,'verified',result.message);assert.equal(f.executed.filter(command=>command==='no onu 7').length,1);assert.equal(f.executed.filter(command=>/^onu \d/.test(command)).length,1);assert.equal(result.id,first.id);
 });
+for(const after of[false,true])test('manual SmartOLT relocation recovers a lost delete acknowledgement without clearing ACS or duplicating delete '+after,async t=>{
+ const f=await fixture(t,{relocation:true}),policy=require('../src/olt-onu-policy');policy.save(f.device,f.serial,{services:'manual',acs:'disabled'});
+ let releases=0;f.options.releaseManualServices=async()=>{releases++;assert.equal(f.oldState.present,false);};
+ f.control.cut={command:'no onu 7',after};const first=await f.run();
+ assert.equal(first.status,'retrying',first.message);assert.equal(policy.get(f.device,f.serial).services,'manual');assert.equal(releases,0);
+ const result=await f.retry();assert.equal(result.status,'verified',result.message);assert.equal(releases,1);
+ assert.equal(f.executed.filter(command=>command==='no onu 7').length,1);assert.equal(f.executed.filter(command=>/^onu \d/.test(command)).length,1);
+ assert.equal(policy.get(f.device,f.serial).acs,'disabled');assert.equal(result.id,first.id);
+});
+test('a changed manual override during relocation retry wins before another CLI read',async t=>{
+ const f=await fixture(t,{relocation:true}),policy=require('../src/olt-onu-policy');policy.save(f.device,f.serial,{services:'manual'});
+ f.options.releaseManualServices=async()=>{};f.control.cut={command:'no onu 7',after:false};await f.run();
+ assert.equal(f.latest().status,'retrying');policy.save(f.device,f.serial,{acs:'disabled'});const before=f.nativeCalls.length;
+ const result=await f.retry();assert.equal(result.status,'held');assert.equal(f.nativeCalls.length,before);assert(f.oldState.present);
+});
 for(const after of[false,true])test('lost registration acknowledgement adopts only its original exact SN/address '+after,async t=>{
  const f=await fixture(t);f.control.cut={phase:'register',command:'onu 1 type FB-GPON-AUTO sn '+f.serial,after};const first=await f.run();assert.equal(first.status,'retrying',first.message);const result=await f.retry();assert.equal(result.status,'verified',result.message);assert.equal(f.executed.filter(command=>/^onu \d/.test(command)).length,1);assert.equal(new Set(f.model.onu.services.map(row=>row.vlan)).size,3);
 });

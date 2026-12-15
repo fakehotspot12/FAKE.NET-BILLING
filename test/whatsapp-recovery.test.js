@@ -177,3 +177,85 @@ test('secretary shares admin management and recovery while other role boundaries
   assert.match(section, /: await requirePermission\(req, res, 'wa-gateway:manage'\)/);
   assert.doesNotMatch(section.slice(section.indexOf("pathname === '/api/wa-gateway/waha/recover'"), section.indexOf("pathname === '/api/wa-gateway/waha/start'")), /wahaLogoutSession|wahaDeleteSession/);
 });
+
+test('automatic recovery is disabled for disabled or remote gateways', async () => {
+  let checks = 0;
+  const { recovery } = harness('FAILED', { getStatus: async () => { checks++; return { status: 'FAILED' }; } });
+  await recovery.observe({ ...settings, enabled: false });
+  await recovery.observe({ ...settings, enabled: true, baseUrl: 'http://gateway.example.test:8895' });
+  assert.equal(checks, 0);
+});
+
+test('automatic checks are single-flight and restart only after repeated failures', async () => {
+  let checks = 0;
+  const { recovery, state, advance } = harness('FAILED', {
+    getStatus: async () => { checks++; return { status: state.status }; }
+  });
+  const enabled = { ...settings, enabled: true };
+  const first = await recovery.observe(enabled);
+  assert.equal(first.observing, true);
+  await Promise.all(Array.from({ length: 20 }, () => recovery.observe(enabled)));
+  assert.equal(checks, 1);
+  assert.equal(state.sessionCalls, 0);
+  advance(60000);
+  assert.equal((await recovery.observe(enabled)).accepted, true);
+  await recovery.waitForIdle(enabled);
+  assert.equal(state.serviceCalls, 1);
+  assert.equal(recovery.status(enabled).phase, 'connected');
+});
+
+test('automatic recovery leaves online and waiting-for-QR sessions alone', async () => {
+  for (const status of ['WORKING', 'SCAN_QR_CODE']) {
+    const { recovery, state, advance } = harness(status);
+    for (let i = 0; i < 5; i++) {
+      assert.equal((await recovery.observe({ ...settings, enabled: true })).ready, true);
+      advance(60000);
+    }
+    assert.equal(state.sessionCalls + state.serviceCalls, 0);
+  }
+});
+
+test('normal startup gets a two-minute grace before automatic recovery', async () => {
+  const { recovery, state, advance } = harness('STARTING');
+  const enabled = { ...settings, enabled: true };
+  await recovery.observe(enabled);
+  advance(60000);
+  assert.equal((await recovery.observe(enabled)).observing, true);
+  assert.equal(state.sessionCalls, 0);
+  advance(60000);
+  assert.equal((await recovery.observe(enabled)).accepted, true);
+  await recovery.waitForIdle(enabled);
+  assert.equal(state.serviceCalls, 1);
+});
+
+test('automatic recovery respects the manual recovery cooldown after failure', async () => {
+  const { recovery, state, advance } = harness('FAILED', { restartService: async () => { state.serviceCalls++; } });
+  const enabled = { ...settings, enabled: true };
+  await recovery.observe(enabled);
+  advance(60000);
+  await recovery.observe(enabled);
+  await recovery.waitForIdle(enabled);
+  advance(60000);
+  assert.equal((await recovery.observe(enabled)).accepted, false);
+  assert.equal(state.serviceCalls, 1);
+});
+
+test('bad gateway credentials do not trigger automatic session or service restarts', async () => {
+  const { recovery, state, advance } = harness('FAILED', {
+    getStatus: async () => { throw Object.assign(new Error('secret'), { status: 403 }); }
+  });
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await recovery.observe({ ...settings, enabled: true })).reason, 'authentication');
+    advance(60000);
+  }
+  assert.equal(state.sessionCalls + state.serviceCalls, 0);
+});
+
+test('automatic recovery is checked by the existing sender and never starts another timer', () => {
+  const server = fs.readFileSync(path.join(__dirname, '..', 'src/server.js'), 'utf8');
+  const sender = server.slice(server.indexOf('async function runWaGatewaySender'), server.indexOf('async function runWaGatewaySender') + 1300);
+  assert.match(sender, /if \(settings.enabled && provider === 'waha'\)/);
+  assert.match(sender, /await waGatewayRecovery\.observe/);
+  const module = fs.readFileSync(path.join(__dirname, '..', 'src/whatsapp-recovery.js'), 'utf8');
+  assert.doesNotMatch(module, /setInterval|logout|method:\s*['"]DELETE/);
+});

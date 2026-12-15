@@ -1,7 +1,7 @@
 'use strict';
 
 // Exceptions follow the physical SN and connection, never a reusable ONU index.
-const pnp=require('./olt-zte-pnp'),tr=require('./olt-zte-tr069');
+const crypto=require('node:crypto'),pnp=require('./olt-zte-pnp'),tr=require('./olt-zte-tr069');
 const fail=(message,status=409)=>{throw Object.assign(Error(message),{status});};
 const connection=device=>pnp.signature({...device,updatedAt:''});
 function get(device,serial){
@@ -19,4 +19,13 @@ function save(device,serial,input){
 }
 function acs(device,serial){const row=get(device,serial);return row.acs==='disabled'?{enabled:false,acsUrl:''}:row.acs==='manual'&&row.acsUrl?{enabled:true,acsUrl:row.acsUrl}:require('./olt-acs-policy').settings(device);}
 function assertAutomation(device,serial){if(get(device,serial).services==='manual')fail('Layanan ONU diatur manual. Periksa Pengaturan ONU sebelum melanjutkan otomasi.');}
-module.exports={get,save,acs,assertAutomation};
+function registrationRevision(device,serial){
+ if(!/^[A-Z0-9]{12}$/.test(serial)||get(device,serial).services!=='manual')fail('Penanda layanan manual ONU sudah berubah.');
+ const canonical=value=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value;
+ return crypto.createHash('sha256').update(JSON.stringify(canonical(device.onuOverrides[serial]))).digest('hex');
+}
+function releaseRegistrationServices(device,serial,revision){
+ if(typeof revision!=='string'||registrationRevision(device,serial)!==revision)fail('Pengaturan manual ONU berubah selama pemeriksaan.');
+ return save(device,serial,{services:'inherit'});
+}
+module.exports={get,save,acs,assertAutomation,registrationRevision,releaseRegistrationServices};

@@ -2,6 +2,20 @@
 
 Semua perubahan penting FAKE.NET Billing dicatat di file ini.
 
+## [4.8.5] - 2026-12-15
+
+### Fixed
+
+- Memulihkan tombol Hubungkan Ulang ketika status Whatsapp Gateway masih dimuat, terputus, atau gagal dibaca. Status diperbarui hanya saat panel terlihat; proses pemulihan dibatasi agar tidak berulang dan tidak menghapus sesi tertaut.
+- Menyesuaikan pembacaan QR dengan halaman login WhatsApp terbaru pada engine yang sudah diuji. Installer/updater mempertahankan image kustom yang sudah kompatibel, kredensial dan sesi; engine yang belum dikenal tidak ditimpa secara paksa.
+- Memperketat verifikasi relokasi ONU, termasuk layanan manual yang sudah diverifikasi terhapus di posisi lama. Identitas, hak akses dan revisi kebijakan diperiksa kembali sebelum registrasi dilanjutkan.
+- Melengkapi akses speedtest lokal, identitas asal/tujuan dan aset portal. Mode langsung memerlukan izin jaringan lokal browser serta origin yang diizinkan; pilihan yang tersimpan pada setiap instalasi tidak diubah.
+
+### Maintenance
+
+- Menyatukan patch aplikasi yang telah diuji tanpa migrasi data pelanggan, transaksi, jadwal atau pengaturan operasional antar instalasi. Seluruh 26 Virtual Parameters dan konfigurasi ACS kustom tetap dipertahankan.
+- Melengkapi manifest, pengujian regresi dan pemeriksaan paket untuk instalasi baru maupun pembaruan. Tidak menambahkan dependency npm, service, polling modem atau penyimpanan hasil speedtest baru.
+
 ## [4.8.4] - 2026-12-04
 
 ### Added

@@ -599,6 +599,7 @@ sync_genieacs_virtual_parameters
 cleanup_obsolete_worker_runtime
 
 systemctl daemon-reload
+node "$APP_DIR/deploy/whatsapp/prepare.js" "$WAHA_ENV_FILE" --restart
 systemctl start "${active_units[@]}"
 load_env_file
 if [ -f "$GENIEACS_ENV_FILE" ]; then set -a; . "$GENIEACS_ENV_FILE"; set +a; fi

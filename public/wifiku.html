@@ -7,8 +7,8 @@
     <title>WifiKu - __FAKENET_META_TITLE__</title>
     __FAKENET_META_TAGS__
     <link id="appFavicon" rel="icon" href="__FAKENET_META_ICON__">
-    <script src="/wifiku-theme.js?ui=speedtest-setting-20261204"></script>
-    <link rel="stylesheet" href="/wifiku.css?v=fakenet-billing-__FAKENET_APP_VERSION__&ui=speedtest-setting-20261204">
+    <script src="/wifiku-theme.js?ui=speedtest-lan-20261205"></script>
+    <link rel="stylesheet" href="/wifiku.css?v=fakenet-billing-__FAKENET_APP_VERSION__&ui=speedtest-endpoints-20261205">
   </head>
   <body>
     <main class="wifiku-shell">
@@ -252,7 +252,16 @@
               <div><span>Latensi</span><strong id="wifiSpeedLatency">—</strong><small>ms</small></div>
             </div>
             <div id="wifiSpeedControls" class="speed-controls"><button id="wifiSpeedStart" type="button">GO</button></div>
-            <dl class="speed-test-meta"><div><dt>Asal</dt><dd id="wifiSpeedOriginName">Internet</dd><dd class="speed-ip">IP <span id="wifiSpeedPublicIp">—</span></dd><dd><small>Perangkat ini</small></dd></div><div><dt>Tujuan</dt><dd><button id="wifiSpeedServerButton" class="speed-server-button" type="button" aria-haspopup="dialog" aria-controls="wifiSpeedServerDialog"><span id="wifiSpeedServerName">Internet</span><small id="wifiSpeedServerHint">Lokal · Ubah server</small></button></dd></div></dl>
+            <dl class="speed-test-meta">
+              <div class="speed-endpoint speed-endpoint-client">
+                <dt class="speed-endpoint-icon" title="Asal: perangkat Anda"><span class="speed-endpoint-label">Asal</span><svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="5"/><path d="M20 21a8 8 0 0 0-16 0"/></svg></dt>
+                <dd class="speed-endpoint-info"><strong id="wifiSpeedOriginName">Internet</strong><span id="wifiSpeedPublicIp" class="speed-ip">Belum tersedia</span></dd>
+              </div>
+              <div class="speed-endpoint speed-endpoint-server">
+                <dt class="speed-endpoint-icon" title="Tujuan pengujian"><span class="speed-endpoint-label">Tujuan</span><svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><path d="M6 6h.01M6 18h.01"/></svg></dt>
+                <dd class="speed-endpoint-info"><button id="wifiSpeedServerButton" class="speed-server-button" type="button" aria-haspopup="dialog" aria-controls="wifiSpeedServerDialog"><span id="wifiSpeedServerName">Internet</span><span id="wifiSpeedDestinationIp" class="speed-ip">Belum tersedia</span><small id="wifiSpeedServerHint">Utama</small></button></dd>
+              </div>
+            </dl>
             <p id="wifiSpeedStatus" class="speed-status" role="status">Siap diuji.</p>
             <p class="speed-disclaimer">Tes menggunakan kuota internet. Hasil dipengaruhi WiFi, perangkat, dan kondisi jaringan.</p>
           </div>
@@ -324,7 +333,7 @@
     <dialog id="wifiSpeedServerDialog">
       <form method="dialog" id="wifiSpeedServerForm" class="dialog-card">
         <div class="dialog-head-row"><h2>Pilih Server Uji</h2><button id="wifiSpeedServerClose" type="button" aria-label="Tutup pilihan server">×</button></div>
-        <label class="speed-server-option"><input name="speedServer" type="radio" value="billing" checked><span><strong id="wifiSpeedBillingServerName">Internet</strong><small>Lokal</small></span></label>
+        <label class="speed-server-option"><input name="speedServer" type="radio" value="billing" checked><span><strong id="wifiSpeedBillingServerName">Internet</strong><small id="wifiSpeedBillingRoute">Utama</small></span></label>
         <label class="speed-server-option"><input name="speedServer" type="radio" value="cloudflare"><span><strong>Cloudflare Edge</strong><small>Luar</small></span></label>
         <div class="dialog-actions"><button type="submit">Gunakan Server</button></div>
       </form>
@@ -385,6 +394,6 @@
       <div id="supportBody" class="support-body"></div>
     </dialog>
     <div id="toast" class="toast"></div>
-    <script src="/wifiku.js?v=fakenet-billing-__FAKENET_APP_VERSION__&ui=speedtest-setting-20261204" defer></script>
+    <script src="/wifiku.js?v=fakenet-billing-__FAKENET_APP_VERSION__&ui=speedtest-inline-20261206" defer></script>
   </body>
 </html>

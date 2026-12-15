@@ -54,8 +54,15 @@ test('WiFi controls are preserved; GO, results, company and destination replace 
  for(const value of['wifiSettingsTab','wifiSpeedTab','wifiSettingsPanel','wifiSpeedPanel','wifiSpeedGauge','wifiSpeedGoSlot','wifiSpeedBusiness','wifiSpeedServerDialog','wifiSpeedPublicIp','wifikuThemeButton'])assert(html.includes(`id="${value}"`));
  assert(!html.includes('wifiSpeedChart'));assert(!html.includes('Kecepatan Koneksi'));assert.match(html,/id="wifiSpeedPanel"[^>]*hidden/);
  assert(app.includes("if (nextPanel !== 'wifi') stopSpeedtest()"));assert(app.includes('stopSpeedtest(); speedtestController?.reset()'));
- const source=read('public/wifiku-speedtest.js');for(const value of["if (document.hidden) stop()",'engine.pause()','own !== revision','preparation?.abort()','serverDialog.close()'])assert(source.includes(value));
- assert(html.includes('Cloudflare Edge'));assert(html.includes('<small>Lokal</small>'));assert(html.includes('<small>Luar</small>'));assert(!html.includes('VM billing ini'));
+ const source=read('public/wifiku-speedtest.js');for(const value of["if (document.hidden && !launchWindow) stop()",'engine.pause()','own !== revision','preparation?.abort()','serverDialog.close()'])assert(source.includes(value));
+ assert(html.includes('Cloudflare Edge'));assert(html.includes('id="wifiSpeedBillingRoute"'));assert(html.includes('<small>Luar</small>'));assert(!html.includes('VM billing ini'));
+});
+test('local launch has its own destination and never loads or measures through the domain',()=>{
+ const code=read('public/wifiku-speedtest.js'),portal=read('public/wifiku.js');assert(code.includes("business() || 'Internet'"));assert(!code.includes('Via domain'));assert(!code.includes('Via Lokal'));
+ assert(code.indexOf('if (localUrl()) {',code.indexOf('async function start'))<code.indexOf('const loading = abortable'));
+ assert(code.includes("launchWindow.opener = null"));assert(code.includes("'#ticket='"));assert(!code.includes("'?ticket='"));
+ assert(portal.includes("fetch('/speedtest/access'"));assert(portal.includes('if (payload.speedtestAccess) applySpeedtestAccess'));
+ assert(portal.includes('speedtestAccessAbort?.abort()'));assert(portal.includes('speedtestNetworkChanged'));
 });
 test('invalid browser timestamps do not lock the start button indefinitely',()=>{
  const now=100000;assert.equal(speed.cooldownRemaining(now,now),60000);assert.equal(speed.cooldownRemaining(now-30000,now),30000);

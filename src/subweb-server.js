@@ -118,6 +118,7 @@ const SUBWEB_CONFIG = {
       '/wifiku.js',
       '/wifiku-theme.js',
       '/wifiku-speedtest.js',
+      '/wifiku-local-speedtest.js',
       '/vendor/cloudflare-speedtest-1.17.0.js',
       '/support-chat.svg',
       ...PAYMENT_FILES,
@@ -157,6 +158,7 @@ const ALL_PUBLIC_FILES = new Set([
   '/wifiku.js',
   '/wifiku-theme.js',
   '/wifiku-speedtest.js',
+  '/wifiku-local-speedtest.js',
   '/vendor/cloudflare-speedtest-1.17.0.js',
   '/support-chat.svg',
   '/payment-invoice.html',
@@ -221,7 +223,7 @@ function clientAddress(req = {}) {
 
 function applySecurityHeaders(req = {}, res = {}) {
   if (!res || typeof res.setHeader !== 'function') return;
-  const speedtestTarget = ['wifiku', 'all'].includes(SUBWEB_KIND) ? ' https://speed.cloudflare.com' : '';
+  const speedtestTarget = ['wifiku', 'all'].includes(SUBWEB_KIND) ? ' https://speed.cloudflare.com' + (wifiKuSpeedtest.inlineTarget() ? ' ' + wifiKuSpeedtest.inlineTarget() : '') : '';
   const headers = {
     'X-Frame-Options': 'DENY',
     'X-Content-Type-Options': 'nosniff',

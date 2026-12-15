@@ -70,6 +70,8 @@ deploy/systemd/fakenet-billing-waha.service
 deploy/systemd/fakenet-billing-wifiku.service
 deploy/systemd/fakenet-billing.service
 deploy/verify-release.js
+deploy/whatsapp/prepare.js
+deploy/whatsapp/login-qr-patch.json
 docs/screenshots/dashboard.png
 docs/screenshots/genieacs.png
 docs/screenshots/laporan-statistik.png
@@ -366,6 +368,7 @@ test/whatsapp-queue.test.js
 test/whatsapp-recovery.test.js
 test/whatsapp-session.test.js
 test/whatsapp-unit.test.js
+test/whatsapp-compat.test.js
 test/wifiku-modem-status.test.js
 uninstall.sh
 test/olt-zte-acs.test.js
@@ -376,6 +379,7 @@ src/olt-zte-settings.js
 src/olt-automation-profiles.js
 test/olt-zte-settings.test.js
 test/olt-onu-policy.test.js
+test/olt-zte-registration-policy.test.js
 test/olt-automation-profiles.test.js
 test/helpers/olt-settings-fixture.js
 src/olt-zte-view.js
@@ -392,3 +396,7 @@ test/olt-zte-new-management.test.js
 test/wifiku-speedtest.test.js
 src/wifiku-speedtest.js
 test/wifiku-speedtest-server.test.js
+src/wifiku-speedtest-network.js
+public/wifiku-local-speedtest.html
+public/wifiku-local-speedtest.js
+test/wifiku-speedtest-network.test.js
