@@ -4806,13 +4806,13 @@ function radiusSessionServiceType(data = {}, session = {}, user = null) {
   return 'hotspot';
 }
 
-function radiusFindProfile(data = {}, value = '', serviceType = '') {
+function radiusFindProfile(data = {}, value = '', serviceType = '', nasId = '') {
   const needle = String(value || '').trim().toLowerCase();
   if (!needle) return null;
-  return (data.radiusProfiles || []).find((profile) => {
-    const typeOk = !serviceType || profile.serviceType === serviceType;
-    return typeOk && [profile.id, profile.name].some((item) => String(item || '').toLowerCase() === needle);
-  }) || null;
+  const profiles = data.radiusProfiles || [];
+  return profiles.find(profile => (!serviceType || profile.serviceType === serviceType) && String(profile.id || '') === String(value || '').trim())
+    || profiles.find(profile => (!serviceType || profile.serviceType === serviceType) && String(profile.name || '').toLowerCase() === needle
+      && (!nasId || !freeradius.profileAssignmentNasId(data, profile) || freeradius.profileAssignmentNasId(data, profile) === nasId)) || null;
 }
 
 function radiusFindNas(data = {}, value = '') {
@@ -4913,6 +4913,10 @@ function radiusProfileRowsLocal(data = {}, serviceType = 'pppoe') {
         id: profile.id,
         ...userCounts.get(profile.id),
         name: profile.name,
+        nasId: profile.nasId || '',
+        nasName: radiusFindNas(data, profile.nasId || '')?.name || '',
+        assignmentNasId: freeradius.profileAssignmentNasId(data, profile),
+        assignmentNasName: radiusFindNas(data, freeradius.profileAssignmentNasId(data, profile))?.name || '',
         group: profile.groupName || profile.name || (serviceType === 'hotspot' ? 'Hotspot' : 'PPP-DHCP'),
         groupName: profile.groupName || profile.name || '',
         useMikrotikProfile: profile.useMikrotikProfile === true || (Boolean(profile.mikrotikGroup) && !profile.rateLimit),
@@ -5238,6 +5242,9 @@ function radiusUserRowsLocal(data = {}, serviceType = 'pppoe', sessionsByUsernam
         owner: customer.name || '',
         profile: profile.name || '',
         profileId: profile.id || user.profileId || '',
+        boosterEnabled: serviceType === 'pppoe' && user.boosterEnabled === true,
+        boosterProfileId: serviceType === 'pppoe' ? user.boosterProfileId || '' : '',
+        boosterProfile: serviceType === 'pppoe' ? profiles.get(user.boosterProfileId)?.name || '' : '',
         validity: profile.validity || '',
         validitySeconds: profile.validitySeconds || 0,
         quota: profile.quota || '',
@@ -5597,10 +5604,13 @@ async function radiusPayloadLocal(data = {}, section = 'ppp-dhcp', query = {}) {
   };
 }
 
-function radiusUserPayload(payload = {}, serviceType = 'pppoe', data = {}) {
-  const profile = radiusFindProfile(data, payload.profileId || payload.profile, serviceType);
-  const nas = radiusFindNas(data, payload.nasId || payload.nas || payload.routerNas);
-  const accessType = payload.type || payload.accessType || (serviceType === 'hotspot' ? 'Hotspot' : 'PPPoE');
+function radiusUserPayload(payload = {}, serviceType = 'pppoe', data = {}, current = {}) {
+  const hasProfile = ['profileId', 'profile'].some(key => Object.prototype.hasOwnProperty.call(payload, key));
+  const hasNas = ['nasId', 'nas', 'routerNas'].some(key => Object.prototype.hasOwnProperty.call(payload, key));
+  const nas = radiusFindNas(data, hasNas ? payload.nasId || payload.nas || payload.routerNas : current.nasId);
+  const profile = radiusFindProfile(data, hasProfile ? payload.profileId || payload.profile : current.profileId, serviceType, nas?.id || '');
+  if (hasProfile && (payload.profileId || payload.profile) && !profile) throw new Error('Profil tidak ditemukan atau tidak sesuai NAS tujuan.');
+  const accessType = payload.type || payload.accessType || current.accessType || (serviceType === 'hotspot' ? 'Hotspot' : 'PPPoE');
   const memberInvoiceStatus = String(payload.memberInvoiceStatus || payload.invoiceStatus || '').trim().toLowerCase();
   const paymentStatus = normalizeRadiusUserPaymentStatus(
     payload.paymentStatus || (serviceType === 'pppoe' && payloadEnabled(payload.addToMember) ? memberInvoiceStatus : '')
@@ -5621,43 +5631,46 @@ function radiusUserPayload(payload = {}, serviceType = 'pppoe', data = {}) {
     ? 'pending'
     : paidHotspotFromPending
       ? 'active'
-      : (payload.status || (payload.disabled ? 'disabled' : 'active'));
-  const username = String(payload.username || '').trim()
+      : (payload.status || (payload.disabled ? 'disabled' : current.status || 'active'));
+  const username = String(payload.username === undefined ? current.username || '' : payload.username).trim()
     || (String(accessType).toLowerCase() === 'dhcp'
       ? String(payload.macAddress || payload.callerId || payload.memberCode || payload.memberPhone || '').trim()
       : '');
   return {
     username,
-    password: String(accessType).toLowerCase() === 'dhcp' ? '' : payload.password,
+    ...(current.id && !payload.password && String(accessType).toLowerCase() !== 'dhcp' ? {} : { password: String(accessType).toLowerCase() === 'dhcp' ? '' : payload.password }),
     serviceType,
     accessType,
     serviceName: payload.serviceName || payload.service || '',
     profileId: profile?.id || '',
+    ...(payload.boosterEnabled !== undefined ? { boosterEnabled: payloadEnabled(payload.boosterEnabled) } : {}),
+    ...(payload.boosterProfileId !== undefined ? { boosterProfileId: String(payload.boosterProfileId || '').trim() } : {}),
     nasId: nas?.id || '',
-    staticIp: payload.staticIp || payload.ipAddress || '',
-    callerId: payload.callerId || payload.macAddress || '',
+    staticIp: payload.staticIp !== undefined ? payload.staticIp : payload.ipAddress !== undefined ? payload.ipAddress : current.staticIp || '',
+    callerId: payload.callerId || payload.macAddress || current.callerId || '',
     status: nextStatus,
-    isolatedAt: payload.isolatedAt || payload.isolationDate || '',
+    isolatedAt: payload.isolatedAt || payload.isolationDate || current.isolatedAt || '',
     isolationSource: payload.isolationSource || payload.isolatedSource || '',
     isolationReason: payload.isolationReason || payload.suspendReason || '',
-    isolatedByName: payload.isolatedByName || '',
-    isolatedByUsername: payload.isolatedByUsername || '',
-    isolatedByRole: payload.isolatedByRole || '',
+    isolatedByName: payload.isolatedByName || current.isolatedByName || '',
+    isolatedByUsername: payload.isolatedByUsername || current.isolatedByUsername || '',
+    isolatedByRole: payload.isolatedByRole || current.isolatedByRole || '',
     terminatedAt: payload.terminatedAt || '',
     terminationSource: payload.terminationSource || payload.terminatedSource || '',
     terminationReason: payload.terminationReason || payload.terminateReason || '',
     terminatedByName: payload.terminatedByName || '',
     terminatedByUsername: payload.terminatedByUsername || '',
     terminatedByRole: payload.terminatedByRole || '',
-    validUntil: payload.validUntil || '',
+    validUntil: payload.validUntil || current.validUntil || '',
+    expiration: payload.expiration === undefined ? current.expiration || '' : payload.expiration,
     voucherMode: payload.voucherMode || '',
     voucherBatchId: payload.voucherBatchId || '',
     hotspotServer: payload.hotspotServer || payload.server || '',
-    paymentStatus,
-    paidAt: payload.paidAt || '',
+    paymentStatus: paymentStatus || current.paymentStatus || '',
+    paidAt: payload.paidAt || current.paidAt || '',
     amount: paymentStatus === 'free' ? 0 : (payload.amount || payload.price || ''),
     activeDate: payload.memberActiveDate || payload.activeDate || '',
-    note: payload.note || payload.notes || ''
+    note: payload.note ?? payload.notes ?? current.note ?? ''
   };
 }
 
@@ -5679,8 +5692,10 @@ function normalizeRadiusUserPaymentStatus(value = '') {
   return status ? 'paid' : '';
 }
 
-function radiusProfilePayload(payload = {}, serviceType = 'pppoe') {
-  const useMikrotikProfile = payloadEnabled(payload.useMikrotikProfile)
+function radiusProfilePayload(payload = {}, serviceType = 'pppoe', current = {}) {
+  const explicitLinkedMode = Object.prototype.hasOwnProperty.call(payload, 'useMikrotikProfile');
+  payload = { ...current, ...payload };
+  const useMikrotikProfile = explicitLinkedMode ? payloadEnabled(payload.useMikrotikProfile) : payloadEnabled(payload.useMikrotikProfile)
     || (!payload.rateLimit && !payload.burstLimit && !payload.burstThreshold && !payload.burstTime && !payload.minRate && Boolean(payload.mikrotikGroup || payload.routerProfile));
   return {
     name: payload.name || payload.profile || payload.group,
@@ -5689,6 +5704,7 @@ function radiusProfilePayload(payload = {}, serviceType = 'pppoe') {
     mikrotikGroup: useMikrotikProfile ? (payload.mikrotikGroup || payload.routerProfile || '') : '',
     queueType: useMikrotikProfile ? '' : (payload.queueType || ''),
     serviceType,
+    nasId: payload.nasId || '',
     rateLimit: useMikrotikProfile ? '' : (payload.rateLimit || payload.limit || ''),
     burstLimit: useMikrotikProfile ? '' : (payload.burstLimit || ''),
     burstThreshold: useMikrotikProfile ? '' : (payload.burstThreshold || ''),
@@ -6520,10 +6536,10 @@ function randomVoucherCode(length = 6, mode = 'mixed') {
 }
 
 function generateHotspotVouchers(data = {}, payload = {}, actor = {}) {
-  const profile = radiusFindProfile(data, payload.profileId || payload.profile, 'hotspot');
+  const nas = radiusFindNas(data, payload.nasId || payload.nas || payload.routerNas);
+  const profile = radiusFindProfile(data, payload.profileId || payload.profile, 'hotspot', nas?.id || '');
   if (!profile) throw new Error('Profile Hotspot wajib dipilih');
   requireResellerHotspotProfileAccess(data, payload, actor);
-  const nas = radiusFindNas(data, payload.nasId || payload.nas || payload.routerNas);
   const count = Math.max(1, Math.min(500, Math.trunc(Number(payload.count || 1)) || 1));
   const length = Math.max(3, Math.min(32, Math.trunc(Number(payload.nameLength || 6)) || 6));
   const prefix = String(payload.prefix || '').trim();
@@ -7541,7 +7557,7 @@ function hotspotProfileOnlineNasId(data = {}, profile = {}) {
   const online = profileId && packages[profileId] && typeof packages[profileId] === 'object'
     ? packages[profileId]
     : {};
-  return String(profile.online?.nasId || profile.onlineNasId || profile.nasId || online.nasId || '').trim();
+  return String(profile.nasId || profile.online?.nasId || profile.onlineNasId || online.nasId || '').trim();
 }
 
 function resellerHotspotProfileAllowed(data = {}, profile = {}, nas = null) {
@@ -12638,6 +12654,7 @@ function sanitizeHotspotVoucherOnlineSettings(payload = {}, current = {}, data =
         throw new Error(`Pilih NAS penjualan untuk paket ${profile.name || profileId}`);
       }
     }
+    if (source.enabled === true) freeradius.assertProfileNasAssignment(data, profile.id, packageNas?.id || '');
     next.packages[profileId] = {
       enabled: incoming ? source.enabled === true : previous.enabled === true,
       label: String(source.label || profile.name || '').trim().slice(0, 80),
@@ -13007,6 +13024,7 @@ function createHotspotVoucherOrder(data = {}, payload = {}) {
     throw new Error('Pilih site hotspot sebelum membuat order voucher');
   }
   const nas = requestedNas || packageNas;
+  freeradius.assertProfileNasAssignment(data, profile.id, nas.id);
   const now = new Date().toISOString();
   const reference = nextHotspotVoucherOrderReference(data);
   const paymentSettings = data.settings?.paymentGateway || {};
@@ -14709,7 +14727,7 @@ function runtimeSearchDataSignature(data = {}, collections = []) {
 
 const runtimeSearchInflight = new Map();
 async function runtimeSearchCachedPayload(authContext = {}, namespace = '', url = {}, collections = [], producer = async () => ({}), options = {}) {
-  if (!runtimeSearchRequestEnabled(url, options)) {
+  if (options.cache === false || !runtimeSearchRequestEnabled(url, options)) {
     return producer();
   }
   const data = authContext.data || {};
@@ -16944,6 +16962,8 @@ const waGatewayRecovery = createGatewayRecovery({
   authorize: async (settings, actor) => {
     const data = await loadStore(), current = waConnectionSettings(data);
     if (current.baseUrl !== wahaBaseUrl(settings) || wahaSessionName(current) !== wahaSessionName(settings)) return false;
+    if (String(current.token || '') !== String(settings.token || '')
+      || String(current.enabledSince || '') !== String(settings.enabledSince || '')) return false;
     if (actor.username === 'wa-auto-recovery' && !actor.request) return current.enabled === true;
     const user = actor.request && auth.requestUser(actor.request, data, { refresh: false });
     if (!user || !['wa-gateway:manage', 'wa-gateway:recover'].some(p => auth.hasPermission(user, p))) return false;
@@ -25262,7 +25282,7 @@ async function handleApi(req, res, url) {
       authContext,
       'radius-ppp-dhcp',
       url,
-      ['radiusUsers', 'customers', 'monitoringTargets'],
+      ['radiusUsers', 'radiusProfiles', 'radiusNas', 'customers', 'monitoringTargets'],
       () => radiusPayloadLocal(authContext.data, 'ppp-dhcp', {
         tab: String(url.searchParams.get('tab') || 'users').trim(),
         page,
@@ -25274,7 +25294,7 @@ async function handleApi(req, res, url) {
         internet: String(url.searchParams.get('internet') || '').trim(),
         viewer: partnerScope.user
       }),
-      { force: true }
+      { force: true, cache: String(url.searchParams.get('tab') || 'users').trim() !== 'profiles' }
     );
     result.partnerScope = partnerScopeResponse(partnerScope);
     result.deviceRemovalEnabled=customerDeviceRemoval.enabled(authContext.data)&&['radius:write','olt:onu:delete','genieacs:write'].every(permission=>auth.hasPermission(authContext.user,permission));
@@ -25504,6 +25524,9 @@ async function handleApi(req, res, url) {
             ? (store.radiusUsers || []).find((user) => user.id === id)
             : null;
         const previousStatus = String(existing?.status || '').trim().toLowerCase();
+        const previousProfileId = existing?.profileId || '';
+        const previousUsername = existing?.username || '';
+        const previousBooster = { enabled: existing?.boosterEnabled === true, profileId: existing?.boosterProfileId || '' };
         if (existing && !partnerScopedRowVisible(store, existing, authContext.user)) {
           throw new Error('User PPP-DHCP di luar mitra login');
         }
@@ -25525,7 +25548,7 @@ async function handleApi(req, res, url) {
         const next = method === 'POST'
           ? freeradius.addRadiusUser(store, radiusUserPayload(scopedPayload, 'pppoe', store), authContext.user)
           : method === 'PUT'
-            ? freeradius.updateRadiusUser(store, id, radiusUserPayload(scopedPayload, 'pppoe', store), authContext.user)
+            ? freeradius.updateRadiusUser(store, id, radiusUserPayload(scopedPayload, 'pppoe', store, existing), authContext.user)
             : freeradius.deleteRadiusUser(store, id);
         if (method === 'PUT') {
           const reactivationFromIsolation = ['isolated', 'isolir', 'suspend', 'suspended'].includes(previousStatus)
@@ -25573,11 +25596,19 @@ async function handleApi(req, res, url) {
           removedMember = deleteRadiusLinkedMember(store, next, authContext.user, deleteReason);
           orphanMembers = deleteOrphanRadiusMembers(store, authContext.user);
         } else {
-          if (method === 'PUT') {
+          const boosterEditOnly = method === 'PUT' && scopedPayload.boosterEnabled !== undefined
+            && next.profileId === previousProfileId && next.status === previousStatus && next.username === previousUsername;
+          if (method === 'PUT' && !boosterEditOnly) {
             memberProfileSync = syncRadiusMemberProfile(store, next, authContext.user);
           }
-          syncRadiusCustomerStatus(store, next, { previousStatus, actor: authContext.user });
+          if (!boosterEditOnly) syncRadiusCustomerStatus(store, next, { previousStatus, actor: authContext.user });
         }
+        const boosterChanged = previousBooster.enabled !== (next.boosterEnabled === true)
+          || previousBooster.profileId !== (next.boosterProfileId || '');
+        if (boosterChanged && method !== 'DELETE') addActivity(store, 'monitoring', `Booster ${next.username} ${next.boosterEnabled ? 'diaktifkan' : 'dinonaktifkan'} oleh ${authContext.user.name || authContext.user.username}`, {
+          action: 'radius-ppp-booster', radiusUserId: next.id, previous: previousBooster,
+          next: { enabled: next.boosterEnabled === true, profileId: next.boosterProfileId || '' }, billingProfileId: next.profileId
+        });
         const targetUsername = payload.username || url.searchParams.get('username') || next.username || id;
         addActivity(store, 'monitoring', `Radius PPP-DHCP user ${targetUsername || id} ${method === 'POST' ? 'ditambahkan' : method === 'PUT' ? 'diperbarui' : 'dihapus'} oleh ${authContext.user.name || authContext.user.username}`, {
           action: method === 'POST' ? 'radius-ppp-create' : method === 'PUT' ? 'radius-ppp-update' : 'radius-ppp-delete',
@@ -25599,7 +25630,7 @@ async function handleApi(req, res, url) {
         if (method !== 'POST') {
           coa = await freeradiusCoa.disconnectUser(store, next);
         }
-        return { user: next, member, invoice, waQueued, removedMember, orphanMembers, memberProfileSync, coa };
+        return { user: next, member, invoice, waQueued, removedMember, orphanMembers, memberProfileSync, coa, boosterChanged };
       }, {
         includeCore: true,
         persistCollections(result) {
@@ -25618,7 +25649,8 @@ async function handleApi(req, res, url) {
         removedMember: result.removedMember || null,
         orphanMembers: result.orphanMembers || [],
         memberProfileSync: result.memberProfileSync || null,
-        coa: result.coa || null
+        coa: result.coa || null,
+        boosterChanged: result.boosterChanged === true
       });
     } catch (error) {
       sendJson(res, 400, {
@@ -25645,12 +25677,15 @@ async function handleApi(req, res, url) {
     }
     try {
       const { result, data } = await mutate(async (store) => {
+        const previous = (store.radiusProfiles || []).find(profile => profile.id === id);
+        const previousBilling = [previous?.name || '', Number(previous?.price || 0)];
         const next = method === 'POST'
           ? freeradius.addProfile(store, radiusProfilePayload(payload, 'pppoe'), authContext.user)
           : method === 'PUT'
-            ? freeradius.updateProfile(store, id, radiusProfilePayload(payload, 'pppoe'), authContext.user)
+            ? freeradius.updateProfile(store, id, radiusProfilePayload(payload, 'pppoe', previous), authContext.user)
             : freeradius.deleteProfile(store, id);
-        const memberProfileSync = method === 'PUT' ? syncRadiusMembersForProfile(store, next, authContext.user) : [];
+        const billingChanged = previousBilling[0] !== next.name || previousBilling[1] !== Number(next.price || 0);
+        const memberProfileSync = method === 'PUT' && billingChanged ? syncRadiusMembersForProfile(store, next, authContext.user) : [];
         addActivity(store, 'monitoring', `Profile PPP-DHCP ${next.name || id} ${method === 'POST' ? 'ditambahkan' : method === 'PUT' ? 'diperbarui' : 'dihapus'} oleh ${authContext.user.name || authContext.user.username}`, {
           action: method === 'POST' ? 'radius-ppp-profile-create' : method === 'PUT' ? 'radius-ppp-profile-update' : 'radius-ppp-profile-delete',
           radiusProfileId: id || next.id || '',
@@ -25709,7 +25744,7 @@ async function handleApi(req, res, url) {
       authContext,
       'radius-hotspot',
       url,
-      ['radiusUsers', 'customers', 'monitoringTargets', 'hotspotVoucherOrders', 'hotspotVoucherSalesHistory', 'paymentGatewayTransactions'],
+      ['radiusUsers', 'radiusProfiles', 'radiusNas', 'customers', 'monitoringTargets', 'hotspotVoucherOrders', 'hotspotVoucherSalesHistory', 'paymentGatewayTransactions'],
       () => radiusPayloadLocal(authContext.data, 'hotspot', {
         tab,
         page,
@@ -25721,7 +25756,7 @@ async function handleApi(req, res, url) {
         internet: String(url.searchParams.get('internet') || '').trim(),
         viewer: authContext.user
       }),
-      { force: true }
+      { force: true, cache: tab !== 'profiles' }
     );
     sendJson(res, 200, {
       ...result,
@@ -25949,7 +25984,7 @@ async function handleApi(req, res, url) {
         const next = method === 'POST'
           ? freeradius.addRadiusUser(store, radiusUserPayload(lockedPayload, 'hotspot', store), authContext.user)
           : method === 'PUT'
-            ? freeradius.updateRadiusUser(store, id, radiusUserPayload(lockedPayload, 'hotspot', store), authContext.user)
+            ? freeradius.updateRadiusUser(store, id, radiusUserPayload(lockedPayload, 'hotspot', store, existing), authContext.user)
             : freeradius.deleteRadiusUser(store, id);
         let coa = null;
         let removedMember = null;
@@ -26004,10 +26039,11 @@ async function handleApi(req, res, url) {
     }
     try {
       const { result, data } = await mutate(async (store) => {
+        const previous = (store.radiusProfiles || []).find(profile => profile.id === id);
         const next = method === 'POST'
           ? freeradius.addProfile(store, radiusProfilePayload(payload, 'hotspot'), authContext.user)
           : method === 'PUT'
-            ? freeradius.updateProfile(store, id, radiusProfilePayload(payload, 'hotspot'), authContext.user)
+            ? freeradius.updateProfile(store, id, radiusProfilePayload(payload, 'hotspot', previous), authContext.user)
             : freeradius.deleteProfile(store, id);
         addActivity(store, 'monitoring', `Profile Hotspot ${next.name || id} ${method === 'POST' ? 'ditambahkan' : method === 'PUT' ? 'diperbarui' : 'dihapus'} oleh ${authContext.user.name || authContext.user.username}`, {
           action: method === 'POST' ? 'radius-hotspot-profile-create' : method === 'PUT' ? 'radius-hotspot-profile-update' : 'radius-hotspot-profile-delete',

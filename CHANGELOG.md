@@ -2,6 +2,25 @@
 
 Semua perubahan penting FAKE.NET Billing dicatat di file ini.
 
+## [4.8.8] - 2026-12-16
+
+### Added
+
+- Booster opsional per user PPP-DHCP pada form tambah dan edit. Profil teknis serta pool dapat mengikuti profil booster tertaut MikroTik, sementara paket dan nilai tagihan tetap mengikuti profil utama. Default nonaktif; isolir dan status nonaktif tetap didahulukan.
+- Pengunci NAS pada profil PPP-DHCP dan Hotspot untuk mencegah salah pilih saat membuat atau memindahkan user. Profil tanpa pengunci tetap tersedia untuk semua NAS; koneksi lama tidak diputus hanya karena pengaturan profil berubah.
+
+### Fixed
+
+- Memperbarui pilihan profil setelah pengunci NAS disimpan, termasuk NAS penjualan voucher online. Pemeriksaan backend mengikuti pilihan yang sama dengan form.
+- Memilih bacaan RX modem yang lebih baru agar Virtual Parameter lama tidak menutupi redaman terbaru. Pembaruan RX melalui inform dibatasi 15 menit dan hanya membaca parameter optik yang sudah dikenal, tanpa menghapus WAN/WiFi atau menimpa definisi ACS kustom.
+- Memastikan pemulihan WhatsApp memeriksa gambar QR, tetap memperbarui status saat proses berjalan, dan berhenti bila akses atau kredensial berubah. Respons dari form yang sudah ditutup tidak menimpa halaman baru.
+- Menyimpan template WhatsApp hanya memperbarui kelompok template yang diedit, tanpa mengirim ulang status gateway, jadwal, atau template lain yang mungkin telah diubah admin lain.
+- Merapikan detail pelanggan cabut pada layar kecil, membersihkan cabang pilihan provider lama, dan menyamakan istilah pada WhatsApp Gateway.
+
+### Maintenance
+
+- Paket instalasi/pembaruan menyertakan seluruh modul dan 26 Virtual Parameters. Data pelanggan, transaksi, jadwal tiap instalasi, sesi WhatsApp, dan konfigurasi ACS kustom tetap dipertahankan. Tidak ada dependency atau migrasi database baru.
+
 ## [4.8.7] - 2026-12-16
 
 ### Fixed

@@ -39,6 +39,114 @@ async function request(role,method='GET',suffix='',body={},validCsrf=true,handle
  const res=apiResponse();await handler(req,res,new URL(uri,'http://localhost:8891'));return res;
 }
 function apiResponse(){return{writeHead(status,headers={}){this.status=status;this.headers=headers;},end(data){this.body=Buffer.isBuffer(data)?data:JSON.parse(data);}};}
+function pppBoosterFixture(t) {
+ reset();const coa=require('../src/freeradius-coa');
+ const calls=[];t.mock.method(coa,'disconnectUser',async(data,user)=>{calls.push(user.username);return{ok:true};});
+ fixture.settings.radius.preserveRouterIdentity=true;
+ fixture.radiusNas=[{id:'nas-a',name:'NAS-A',address:'192.0.2.10',active:true,secret:'unit'}];
+ fixture.radiusProfiles=[
+   {id:'base',name:'Base',groupName:'Base',serviceType:'pppoe',useMikrotikProfile:true,mikrotikGroup:'Base',price:100000},
+   {id:'boost',name:'Boost',groupName:'Boost',serviceType:'pppoe',useMikrotikProfile:true,mikrotikGroup:'Boost',price:300000}
+ ];
+ fixture.customers=[{id:'member',username:'sample',name:'Sample',status:'active',packageName:'Base',price:75000,discount:5000,addons:[{name:'TV',amount:10000}],nextDue:'2099-01-01'}];
+ fixture.radiusUsers=[{id:'user',username:'sample',password:'keep-password',profileId:'base',nasId:'nas-a',customerId:'member',serviceType:'pppoe',accessType:'PPPoE',status:'active',note:'keep-note'}];
+ fixture.invoices=[{id:'invoice',customerId:'member',status:'pending',amount:75000,period:'2099-01',dueDate:'2099-01-01'}];
+ fixture.payments=[{id:'payment',amount:100000}];fixture.waMessages=[];
+ return calls;
+}
+test('profile option reads immediately reflect a NAS lock save without waiting for runtime cache expiry',async t=>{
+ pppBoosterFixture(t);fixture.radiusNas.push({id:'nas-b',name:'NAS-B',address:'192.0.2.11',secret:'unit',active:true});
+ for(const section of ['ppp-dhcp','hotspot']){
+  if(section==='hotspot')fixture.radiusProfiles.push({id:'cache-hotspot',name:'Cache Hotspot',serviceType:'hotspot',price:5000});
+  const id=section==='ppp-dhcp'?'base':'cache-hotspot',uri='/api/radius/'+section+'?tab=profiles&page=1&limit=100&cacheTest=nas-lock';
+  // Exercise collection signatures as used by PostgreSQL, not the JSON-store timestamp.
+  fixture.updatedAt='';
+  const before=await request('admin','GET',uri);assert.equal(before.status,200);
+  assert(before.body.rows.some(row=>row.id===id));
+  assert.equal((await request('admin','PUT','/api/radius/'+section+'/profiles/'+id,{nasId:'nas-b'})).status,200);
+  fixture.updatedAt='';
+  const after=await request('admin','GET',uri);assert.equal(after.status,200);
+  if(section==='ppp-dhcp'){
+   const all=await request('admin','GET','/api/radius/'+section+'?tab=profiles&page=1&limit=100');
+   assert.equal(all.body.rows.find(row=>row.id===id)?.nasId,'nas-b');
+  }
+  const expected=fixture.radiusProfiles.find(row=>row.id===id);const found=after.body.rows.find(row=>row.id===id);
+  assert.equal(found?.nasId,expected.nasId);
+ }
+});
+test('Hotspot profile options reflect online NAS changes immediately and enforce the same binding on writes',async t=>{
+ pppBoosterFixture(t);fixture.radiusNas.push({id:'nas-b',name:'NAS-B',address:'192.0.2.11',secret:'unit',active:true});
+ fixture.radiusProfiles.push({id:'online-bound',name:'Online Bound',serviceType:'hotspot',price:5000});fixture.updatedAt='';
+ const uri='/api/radius/hotspot?tab=profiles&cacheTest=online-nas';
+ const before=await request('admin','GET',uri);assert.equal(before.body.rows.find(row=>row.id==='online-bound').assignmentNasId,'');
+ fixture.settings.hotspotVoucherOnline={packages:{'online-bound':{nasId:'nas-b',enabled:true}}};
+ const after=await request('admin','GET',uri),profile=after.body.rows.find(row=>row.id==='online-bound');assert.equal(profile.nasId,'');assert.equal(profile.assignmentNasId,'nas-b');assert.equal(profile.assignmentNasName,'NAS-B');
+ const rejected=await request('admin','POST','/api/radius/hotspot/users',{username:'wrong-site',profileId:'online-bound',nasId:'nas-a',paymentStatus:'paid'});assert.equal(rejected.status,400);assert.match(rejected.body.error,/NAS/);
+});
+test('NAS-only profile edits preserve custom member billing, legacy connections and profile settings',async t=>{
+ const calls=pppBoosterFixture(t);fixture.radiusNas.push({id:'nas-b',name:'NAS-B',address:'192.0.2.11',secret:'unit',active:true});
+ const original=structuredClone({customers:fixture.customers,invoices:fixture.invoices,payments:fixture.payments,users:fixture.radiusUsers});
+ const response=await request('admin','PUT','/api/radius/ppp-dhcp/profiles/base',{nasId:'nas-b'});
+ assert.equal(response.status,200,JSON.stringify(response.body));assert.equal(response.body.profile.nasId,'nas-b');assert.equal(response.body.profile.nasName,'NAS-B');assert.equal(response.body.profile.price,100000);
+ assert.deepEqual({customers:fixture.customers,invoices:fixture.invoices,payments:fixture.payments,users:fixture.radiusUsers},original);assert.deepEqual(calls,[]);assert.deepEqual(response.body.memberProfileSync,[]);
+ const invalid=await request('admin','POST','/api/radius/ppp-dhcp/users',{username:'foreign',password:'unit',profileId:'base',nasId:'nas-a'});assert.equal(invalid.status,400);assert.match(invalid.body.error,/NAS/);assert.equal(fixture.radiusUsers.length,1);
+ const legacy=await request('admin','PUT','/api/radius/ppp-dhcp/users/user',{profileId:'base',nasId:'nas-a',boosterEnabled:false});assert.equal(legacy.status,200,JSON.stringify(legacy.body));assert.equal(legacy.body.user.nasId,'nas-a');
+ assert.equal((await request('collector','PUT','/api/radius/ppp-dhcp/profiles/base',{nasId:'nas-a'})).status,403);
+});
+test('profile API saves optional NAS locks for both services and prevents wrong-NAS hotspot generation',async t=>{
+ pppBoosterFixture(t);fixture.radiusNas.push({id:'nas-b',name:'NAS-B',address:'192.0.2.11',secret:'unit',active:true});
+ for(const section of ['ppp-dhcp','hotspot']){
+  const created=await request('admin','POST','/api/radius/'+section+'/profiles',{name:'Locked '+section,nasId:'nas-a',price:5000,rateLimit:'5M/5M'});
+  assert.equal(created.status,200,JSON.stringify(created.body));assert.equal(created.body.profile.nasId,'nas-a');
+  const linked=await request('admin','PUT','/api/radius/'+section+'/profiles/'+created.body.profile.id,{useMikrotikProfile:true,mikrotikGroup:'Native'});assert.equal(linked.body.profile.useMikrotikProfile,true);
+  const manual=await request('admin','PUT','/api/radius/'+section+'/profiles/'+created.body.profile.id,{useMikrotikProfile:false,rateLimit:''});assert.equal(manual.status,200,JSON.stringify(manual.body));assert.equal(manual.body.profile.useMikrotikProfile,false);
+  assert.equal((await request('admin','PUT','/api/radius/'+section+'/profiles/'+created.body.profile.id,{nasId:'absent'})).status,400);
+  if(section==='hotspot'){
+   const profile=created.body.profile.id,before=fixture.radiusUsers.length;
+   const rejected=await request('admin','POST','/api/radius/hotspot/users/generate',{profileId:profile,nasId:'nas-b',count:2});assert.equal(rejected.status,400);assert.match(rejected.body.error,/NAS/);assert.equal(fixture.radiusUsers.length,before);
+   const allowed=await request('admin','POST','/api/radius/hotspot/users/generate',{profileId:profile,nasId:'nas-a',count:2});assert.equal(allowed.status,200,JSON.stringify(allowed.body));assert.equal(allowed.body.created,2);
+  }
+ }
+});
+test('same-name PPP profiles resolve by selected NAS for legacy clients and by ID for new forms',async t=>{
+ pppBoosterFixture(t);fixture.radiusNas.push({id:'nas-b',name:'NAS-B',address:'192.0.2.11',secret:'unit',active:true});
+ fixture.radiusProfiles[0].nasId='nas-a';fixture.radiusProfiles.push({...fixture.radiusProfiles[0],id:'base-b',nasId:'nas-b',price:200000});
+ const created=await request('admin','POST','/api/radius/ppp-dhcp/users',{username:'same-name',password:'unit',profile:'Base',nas:'nas-b'});
+ assert.equal(created.status,200,JSON.stringify(created.body));assert.equal(created.body.user.profileId,'base-b');
+ const direct=await request('admin','POST','/api/radius/ppp-dhcp/users',{username:'direct',password:'unit',profileId:'base',nasId:'nas-b'});assert.equal(direct.status,400);assert.match(direct.body.error,/NAS/);
+});
+test('PPP booster API saves a separate technical profile, preserves custom billing amounts, and disconnects only its user',async t=>{
+ const calls=pppBoosterFixture(t),original=structuredClone({customers:fixture.customers,invoices:fixture.invoices,payments:fixture.payments,wa:fixture.waMessages});
+ const body={boosterEnabled:true,boosterProfileId:'boost'};
+ const endpoint='/api/radius/ppp-dhcp/users/user';
+ assert.equal((await request('collector','PUT',endpoint,body)).status,403);
+ const enabled=await request('admin','PUT',endpoint,body);
+ assert.equal(enabled.status,200,JSON.stringify(enabled.body));assert.equal(enabled.body.user.boosterProfileId,'boost');assert.equal(enabled.body.user.profileId,'base');
+ assert.deepEqual({customers:fixture.customers,invoices:fixture.invoices,payments:fixture.payments,wa:fixture.waMessages},original);
+ assert.equal(fixture.radiusUsers[0].password,'keep-password');assert.equal(fixture.radiusUsers[0].note,'keep-note');
+ assert.deepEqual(calls,['sample']);assert(fixture.activity.some(row=>row.meta.action==='radius-ppp-booster'));
+ assert.equal((await request('admin','PUT',endpoint,{boosterEnabled:false})).status,200);
+ assert.equal(fixture.radiusUsers[0].boosterEnabled,false);assert.equal(fixture.radiusUsers[0].profileId,'base');
+ assert.deepEqual({customers:fixture.customers,invoices:fixture.invoices,payments:fixture.payments,wa:fixture.waMessages},original);
+});
+test('editing booster does not reactivate an isolated member or reset isolation history',async t=>{
+ pppBoosterFixture(t);
+ Object.assign(fixture.radiusUsers[0],{status:'isolated',isolatedAt:'2026-12-01',isolationSource:'billing-auto',isolatedByName:'Sistem'});
+ fixture.customers[0].status='isolir';
+ const response=await request('admin','PUT','/api/radius/ppp-dhcp/users/user',{boosterEnabled:true,boosterProfileId:'boost'});
+ assert.equal(response.status,200,JSON.stringify(response.body));
+ assert.equal(fixture.radiusUsers[0].status,'isolated');assert.equal(fixture.customers[0].status,'isolir');
+ assert.equal(fixture.radiusUsers[0].isolatedAt,'2026-12-01');assert.equal(fixture.radiusUsers[0].isolatedByName,'Sistem');
+ assert.equal(require('../src/freeradius-core').effectiveRadiusProfile(fixture,fixture.radiusUsers[0]).id,'base');
+});
+test('add PPP user supports booster but derives the member price and package from the main profile',async t=>{
+ pppBoosterFixture(t);fixture.settings.radius.preserveRouterIdentity=false;fixture.settings.billing.migrationHold=false;
+ const response=await request('admin','POST','/api/radius/ppp-dhcp/users',{username:'new-sample',password:'unit',type:'PPPoE',profile:'Base',nas:'nas-a',boosterEnabled:true,boosterProfileId:'boost',addToMember:true,memberName:'Demo',memberPhone:'081234567890',memberInvoiceStatus:'paid',memberActiveDate:'2026-12-16'});
+ assert.equal(response.status,200,JSON.stringify(response.body));
+ assert.equal(response.body.user.profileId,'base');assert.equal(response.body.user.boosterEnabled,true);
+ assert.equal(response.body.member.packageName,'Base');assert.equal(response.body.member.price,100000);
+ assert.equal(fixture.invoices.length,1);assert.equal(fixture.payments.length,1);
+});
 test('GenieACS NAS locks protect lists, counters, pending ONTs and single-device forms without leaking other NAS',async()=>{
  reset();fixture.settings.genieAcs={enabled:true,baseUrl:'http://192.0.2.241:7557'};const genie=require('../src/genieacs'),original={listDevices:genie.listDevices,recentPendingDevices:genie.recentPendingDevices,getDevice:genie.getDevice,getWifiConfiguration:genie.getWifiConfiguration,getClientCounts:genie.getClientCounts};
  const tech=fixture.users.find(row=>row.role==='technician');tech.lockedNasIds=['nas-a'];let detailReads=0,listOptions;

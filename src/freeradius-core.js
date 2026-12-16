@@ -483,6 +483,39 @@ function publicProfile(profile = {}) {
   return { ...profile };
 }
 
+function profileNasSetting(data, input = {}, current = {}) {
+  const value = text(input.nasId === undefined ? current.nasId : input.nasId);
+  if (!value || value === 'all') return '';
+  const nas = radiusNasEntries(data, { includeUnconfigured: true }).find(row => row.id === value);
+  if (!nas || nas.active === false && value !== current.nasId) throw new Error('Pilih NAS profil yang tersedia.');
+  if (value !== current.nasId && current.serviceType === 'hotspot') {
+    const online = data.settings?.hotspotVoucherOnline?.packages?.[current.id];
+    if (online?.enabled === true && online.nasId && online.nasId !== value) {
+      throw new Error('NAS profil berbeda dari NAS penjualan voucher online. Sesuaikan atau nonaktifkan paket online terlebih dahulu.');
+    }
+    if ((data.hotspotVoucherOrders || []).some(order => order.profileId === current.id && order.nasId && order.nasId !== value
+      && !order.vouchers?.length && !['expired', 'failed', 'cancelled', 'canceled', 'closed'].includes(order.status))) {
+      throw new Error('Masih ada pesanan voucher pada NAS lain. Selesaikan atau tunggu pesanan berakhir sebelum mengunci profil.');
+    }
+  }
+  return nas.id;
+}
+
+function profileAssignmentNasId(data, profile = {}) {
+  if (text(profile.nasId) && profile.nasId !== 'all') return text(profile.nasId);
+  return normalizeServiceType(profile.serviceType) === 'hotspot'
+    ? text(data.settings?.hotspotVoucherOnline?.packages?.[profile.id]?.nasId) : '';
+}
+
+function assertProfileNasAssignment(data, profileId, nasId, current = null) {
+  if (current && current.profileId === text(profileId) && text(current.nasId) === text(nasId)) return;
+  const profile = (data.radiusProfiles || []).find(row => row.id === profileId);
+  const lockedNasId = profile ? profileAssignmentNasId(data, profile) : '';
+  if (lockedNasId && lockedNasId !== 'all' && lockedNasId !== text(nasId)) {
+    throw new Error('Profil tidak sesuai NAS tujuan. Pilih NAS dan profil yang sesuai.');
+  }
+}
+
 function publicRadiusUser(data, user = {}) {
   const profile = (data.radiusProfiles || []).find((item) => item.id === user.profileId) || {};
   const nas = radiusNasEntries(data, { includeUnconfigured: true }).find((item) => item.id === user.nasId) || {};
@@ -560,6 +593,7 @@ function addProfile(data, input, actor) {
   const useMikrotikProfile = input.useMikrotikProfile === true;
   const bandwidth = normalizeProfileBandwidth(input, useMikrotikProfile);
   const serviceType = normalizeServiceType(input.serviceType);
+  const nasId = profileNasSetting(data, input);
   const item = {
     id: createId('rpf'),
     name,
@@ -567,6 +601,7 @@ function addProfile(data, input, actor) {
     useMikrotikProfile,
     mikrotikGroup: text(input.mikrotikGroup || input.routerProfile),
     serviceType,
+    nasId,
     queueType: useMikrotikProfile ? '' : normalizeQueueType(input.queueType, serviceType),
     ...bandwidth,
     validity: text(input.validity),
@@ -591,6 +626,12 @@ function updateProfile(data, id, input, actor) {
   ensureArrays(data);
   const item = data.radiusProfiles.find((profile) => profile.id === id);
   if (!item) throw new Error('Profile tidak ditemukan');
+  const nasId = profileNasSetting(data, input, item);
+  if (data.radiusUsers.some(user => user.boosterEnabled === true && user.boosterProfileId === id)
+    && (input.active === false || input.useMikrotikProfile !== true || !text(input.mikrotikGroup)
+      || normalizeServiceType(input.serviceType || item.serviceType) !== 'pppoe')) {
+    throw new Error('Profil booster yang masih digunakan harus tetap aktif dan tertaut ke MikroTik.');
+  }
   const useMikrotikProfile = input.useMikrotikProfile === true;
   const bandwidth = normalizeProfileBandwidth(input, useMikrotikProfile);
   const serviceType = normalizeServiceType(input.serviceType || item.serviceType);
@@ -599,6 +640,7 @@ function updateProfile(data, id, input, actor) {
   item.useMikrotikProfile = useMikrotikProfile;
   item.mikrotikGroup = text(input.mikrotikGroup || input.routerProfile);
   item.serviceType = serviceType;
+  item.nasId = nasId;
   item.queueType = useMikrotikProfile ? '' : normalizeQueueType(input.queueType, serviceType);
   Object.assign(item, bandwidth);
   item.validity = text(input.validity);
@@ -618,6 +660,9 @@ function updateProfile(data, id, input, actor) {
 
 function deleteProfile(data, id) {
   ensureArrays(data);
+  if (data.radiusUsers.some(user => user.boosterEnabled === true && user.boosterProfileId === id)) {
+    throw new Error('Profil masih dipakai sebagai booster. Matikan atau ganti booster user terlebih dahulu.');
+  }
   const used = data.radiusUsers.some((user) => user.profileId === id);
   const index = data.radiusProfiles.findIndex((profile) => profile.id === id);
   if (index === -1) throw new Error('Profile tidak ditemukan');
@@ -644,6 +689,8 @@ function addRadiusUser(data, input, actor) {
   const status = normalizeStatus(input.status);
   const isolated = status === 'isolated';
   const terminated = status === 'terminated';
+  assertProfileNasAssignment(data, input.profileId, input.nasId);
+  const booster = radiusBoosterSettings(data, { ...input, serviceType });
   const item = {
     id: createId('rus'),
     username,
@@ -652,6 +699,7 @@ function addRadiusUser(data, input, actor) {
     accessType: text(input.accessType || input.type || (serviceType === 'hotspot' ? 'Hotspot' : 'PPPoE')),
     serviceName: text(input.serviceName || input.service),
     profileId: text(input.profileId),
+    ...booster,
     nasId: text(input.nasId),
     customerId: text(input.customerId),
     staticIp: normalizeStaticIp(input.staticIp),
@@ -704,6 +752,8 @@ function updateRadiusUser(data, id, input, actor) {
     ? usernameKey(data, user.username) === usernameKey(data, username)
     : user.username.toLowerCase() === username.toLowerCase()));
   if (exists) throw new Error('Username Radius sudah ada');
+  assertProfileNasAssignment(data, input.profileId, input.nasId, item);
+  const booster = radiusBoosterSettings(data, { ...input, serviceType }, item);
   item.username = username;
   if (serviceType === 'hotspot' || (preserveIdentity
     ? Object.prototype.hasOwnProperty.call(input, 'password')
@@ -717,6 +767,7 @@ function updateRadiusUser(data, id, input, actor) {
     item.serviceName = text(input.serviceName || input.service);
   }
   item.profileId = text(input.profileId);
+  Object.assign(item, booster);
   item.nasId = text(input.nasId);
   if (Object.prototype.hasOwnProperty.call(input, 'customerId')) {
     item.customerId = text(input.customerId);
@@ -792,6 +843,34 @@ function deleteRadiusUser(data, id) {
   const index = data.radiusUsers.findIndex((user) => user.id === id);
   if (index === -1) throw new Error('User Radius tidak ditemukan');
   return data.radiusUsers.splice(index, 1)[0];
+}
+
+function radiusBoosterSettings(data, input = {}, current = {}) {
+  const enabled = input.boosterEnabled === undefined ? current.boosterEnabled === true : input.boosterEnabled === true;
+  if (!enabled) return { boosterEnabled: false, boosterProfileId: '' };
+  if (radiusUserServiceType(data, input, current) !== 'pppoe') throw new Error('Booster hanya tersedia untuk PPP-DHCP.');
+  const id = text(input.boosterProfileId === undefined ? current.boosterProfileId : input.boosterProfileId);
+  const profile = (data.radiusProfiles || []).find(row => row.id === id);
+  if (!profile || profile.active === false || normalizeServiceType(profile.serviceType) !== 'pppoe') throw new Error('Pilih profil booster PPP-DHCP yang aktif.');
+  if (profile.id === (input.profileId === undefined ? current.profileId : input.profileId)) throw new Error('Profil booster harus berbeda dari profil utama.');
+  if (profile.useMikrotikProfile !== true || !text(profile.mikrotikGroup)) throw new Error('Profil booster harus tertaut ke profil MikroTik agar pool ikut berubah.');
+  if (text(input.staticIp === undefined ? current.staticIp : input.staticIp)) throw new Error('Kosongkan IP Address statis sebelum memakai pool booster.');
+  const nasId = text(input.nasId === undefined ? current.nasId : input.nasId);
+  const nas = radiusNasEntries(data, { includeUnconfigured: true }).find(row => row.id === nasId && row.active !== false);
+  if (!nas) throw new Error('Pilih NAS tujuan sebelum mengaktifkan booster.');
+  const unchanged = current.boosterEnabled === true && current.boosterProfileId === id && current.nasId === nasId;
+  if (!unchanged && profile.nasId && profile.nasId !== 'all' && profile.nasId !== nas.id) throw new Error('Profil booster tidak tersedia untuk NAS ini.');
+  return { boosterEnabled: true, boosterProfileId: profile.id };
+}
+
+function effectiveRadiusProfile(data, user, profiles = new Map((data.radiusProfiles || []).map(p => [p.id, p]))) {
+  const main = profiles.get(user.profileId) || {};
+  const boost = profiles.get(user.boosterProfileId);
+  if (user.boosterEnabled !== true || normalizeStatus(user.status) !== 'active' || user.staticIp
+    || normalizeServiceType(main.serviceType || user.serviceType) !== 'pppoe' || !boost || boost.active === false
+    || normalizeServiceType(boost.serviceType) !== 'pppoe' || boost.useMikrotikProfile !== true
+    || !text(boost.mikrotikGroup) || !user.nasId) return main;
+  return boost;
 }
 
 function freeradiusRows(data) {
@@ -897,8 +976,9 @@ function freeradiusRows(data) {
     }
   }
 
+  const profiles = new Map(data.radiusProfiles.map(p => [p.id, p]));
   for (const user of data.radiusUsers) {
-    const profile = data.radiusProfiles.find((item) => item.id === user.profileId) || {};
+    const profile = effectiveRadiusProfile(data, user, profiles);
     const serviceType = radiusUserServiceType(data, user, user);
     if (manualUnpaidHotspotUser(user, serviceType)) continue;
     const terminatedPortalAccess = user.status === 'terminated' && serviceType !== 'hotspot';
@@ -1019,12 +1099,16 @@ module.exports = {
   deleteNas,
   deleteProfile,
   deleteRadiusUser,
+  radiusBoosterSettings,
+  effectiveRadiusProfile,
   freeradiusRows,
   mikrotikRateLimit,
   normalizeQueueType,
   profileGroupName,
   publicNas,
   publicProfile,
+  profileAssignmentNasId,
+  assertProfileNasAssignment,
   queueCarrierGroupName,
   queueTypeRouterValue,
   publicRadiusUser,

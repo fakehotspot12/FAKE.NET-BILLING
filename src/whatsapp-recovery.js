@@ -61,7 +61,12 @@ function createGatewayRecovery({ keyFor, getStatus, connectSession, restartServi
     if (status && isConnected(status)) return true;
     if (!status || !needsQr(status)) return false;
     try { return await qrReady(settings); }
-    catch (error) { if ([401, 403].includes(Number(error.status))) throw new Error('Akses gateway ditolak. Periksa konfigurasi gateway.'); return false; }
+    catch (error) {
+      if ([401, 403].includes(Number(error.status))) {
+        throw Object.assign(new Error('Akses gateway ditolak. Periksa konfigurasi gateway.'), { status: Number(error.status) });
+      }
+      return false;
+    }
   };
   const snapshot = job => job ? {
     running: job.running, phase: job.phase, startedAt: job.startedAt, finishedAt: job.finishedAt,
@@ -151,17 +156,17 @@ function createGatewayRecovery({ keyFor, getStatus, connectSession, restartServi
         let status = null;
         try {
           status = await getStatus(settings);
+          if (await ready(settings, status)) {
+            observation.failures = 0;
+            observation.failedSince = null;
+            return { ready: true };
+          }
         } catch (error) {
           if ([401, 403].includes(Number(error.status))) {
             observation.failures = 0;
             observation.failedSince = null;
             return { skipped: true, reason: 'authentication' };
           }
-        }
-        if (status && (isConnected(status) || needsQr(status))) {
-          observation.failures = 0;
-          observation.failedSince = null;
-          return { ready: true };
         }
         observation.failedSince ??= now();
         observation.failures += 1;

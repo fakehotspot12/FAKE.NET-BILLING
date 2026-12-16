@@ -779,12 +779,16 @@ function usernameIdentityProjection(cfg = normalizeSettings({})) {
 
 function firstValidRxPowerParameter(device = {}, paths = [], accept = () => true) {
   const rawZtePaths = paths.filter(path => /(?:X_ZTE-COM_WANPONInterfaceConfig\.RXPower|WANEthernetInterfaceConfig\.X_ZTE-COM_RxPower)$/i.test(path));
+  const candidates = [];
   for (const path of [...rawZtePaths, ...paths.filter(path => !rawZtePaths.includes(path))]) {
     const value = getPathValue(device, path);
     if (!value || rxPowerNumber(value, path) === null || !accept(value, path)) continue;
-    return { path, value };
+    candidates.push({ path, value, at: Date.parse(rxPowerTimestamp(device, path)) || 0 });
   }
-  return { path: '', value: '' };
+  // Preserve configured preference on ties, but never let an old VP mask a
+  // newer optical measurement reported by the modem.
+  candidates.sort((a, b) => b.at - a.at);
+  return candidates.length ? { path: candidates[0].path, value: candidates[0].value } : { path: '', value: '' };
 }
 
 function pppPasswordParameterCandidates(usernameParameter = '', fallbackParameters = DEFAULT_PPP_PASSWORD_PARAMETERS) {

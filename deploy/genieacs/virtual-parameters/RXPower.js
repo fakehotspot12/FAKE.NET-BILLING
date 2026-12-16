@@ -37,7 +37,10 @@ function normalize(value, path) {
 const knownPaths = paths.map(path => declare(path, { path: 1 }));
 commit();
 const knownNames = knownPaths.map(rows => Array.from(rows, item => item.path));
-const cachedValues = knownNames.map(names => names.map(path => declare(path, { value: 1 })));
+// Honor an explicit refresh of this VP; cache-only evaluations keep value: 1.
+const requestedAt = typeof args !== "undefined" ? Number(args[0] && args[0].value) : 0;
+const refreshAt = Number.isFinite(requestedAt) && requestedAt > 1 ? requestedAt : 1;
+const cachedValues = knownNames.map(names => names.map(path => declare(path, { value: refreshAt })));
 commit();
 
 let result = null;

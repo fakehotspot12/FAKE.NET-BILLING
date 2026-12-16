@@ -14,14 +14,14 @@ function device(value, parameter = rawPath, virtual) {
   if (virtual !== undefined) raw.VirtualParameters = { RXPower: { _value: virtual } };
   return raw;
 }
-function evaluateVp(raw) {
+function evaluateVp(raw, args = []) {
   const reads = [];
-  const result = new Function('declare', 'commit', vp)((parameter, freshness = {}) => {
+  const result = new Function('declare', 'commit', 'args', vp)((parameter, freshness = {}) => {
     reads.push({ parameter, freshness });
     if (parameter === rawPath && freshness.value) return { path: rawPath, value: [raw] };
     if (parameter === rawPath.replace('.1.', '.*.')) return [{ path: rawPath, value: [raw] }];
     return [];
-  }, () => {});
+  }, () => {}, args);
   return { value: result.value[0] === '' ? null : Number(result.value[0]), reads };
 }
 function backfill(value) {
@@ -75,4 +75,39 @@ test('raw GPON aliases remain readable if virtual cache needs rebuilding', () =>
     const parameter = `InternetGatewayDevice.WANDevice.1.${family}.RXPower`;
     assert.equal(genie.normalizeDevice(device(156, parameter), {}).rxPowerValue, -18.07);
   }
+});
+
+test('newer native Huawei RX supersedes a months-old virtual value without changing units', () => {
+  const path = 'InternetGatewayDevice.WANDevice.1.X_GponInterafceConfig.RXPower';
+  const raw = device(-33, path, '-15');
+  raw.VirtualParameters.RXPower._timestamp = '2026-09-07T13:08:22.627Z';
+  raw.InternetGatewayDevice.WANDevice[1].X_GponInterafceConfig.RXPower._timestamp = '2026-12-16T04:47:41.117Z';
+  const row = genie.normalizeDevice(raw, {});
+  assert.equal(row.rxPowerValue, -33);
+  assert.equal(row.rxPowerParameter, path);
+  assert.equal(row.rxPowerAt, '2026-12-16T04:47:41.117Z');
+});
+test('RX freshness keeps a newer valid VP and ignores invalid or future native samples', () => {
+  const path = 'InternetGatewayDevice.WANDevice.1.X_GponInterafceConfig.RXPower';
+  const raw = device(-33, path, '-19');
+  raw.VirtualParameters.RXPower._timestamp = '2026-12-16T05:00:00Z';
+  const native = raw.InternetGatewayDevice.WANDevice[1].X_GponInterafceConfig.RXPower;
+  for (const timestamp of ['2026-09-01T00:00:00Z', '2099-01-01T00:00:00Z', 'invalid']) {
+    native._timestamp = timestamp;
+    assert.equal(genie.normalizeDevice(raw, {}).rxPowerValue, -19);
+  }
+  native._timestamp = '2026-12-16T06:00:00Z'; native._value = 0;
+  assert.equal(genie.normalizeDevice(raw, {}).rxPowerValue, -19);
+});
+test('explicit VP refresh requests only known RX leaves and propagates requested freshness', () => {
+  const requestedAt = 1797390000000;
+  const { reads, value } = evaluateVp(46, [{ value: requestedAt }]);
+  assert.equal(value, -23.37);
+  assert.deepEqual(reads.filter(row => row.freshness.value), [{ parameter: rawPath, freshness: { value: requestedAt } }]);
+  assert(reads.filter(row => row.freshness.path).every(row => row.freshness.path === 1));
+  const { hardenInformProvisionScript } = require('../deploy/genieacs/bootstrap');
+  const script = hardenInformProvisionScript('const daily = Date.now() - 86400000;');
+  assert.equal(script.match(/declare\("VirtualParameters\.RXPower"/g).length, 1);
+  assert.equal(hardenInformProvisionScript(script), script);
+  assert.match(script, /15 \* 60 \* 1000/);
 });

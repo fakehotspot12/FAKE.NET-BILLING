@@ -6721,39 +6721,25 @@ function statisticsRemovedCustomerRowsMarkup(rows = []) {
           row.memberCode ? `ID ${row.memberCode}` : ''
         ].filter(Boolean).join(' · ') || '-';
         const stoppedBy = row.removedByName || row.removedByUsername || '-';
-        const note = row.reasonNote || '-';
+        const note = row.reasonNote || '';
         return `
           <article class="statistics-removed-row">
-            <div class="statistics-removed-no">${displayNumber(index + 1)}</div>
-            <div class="statistics-removed-main">
-              <strong title="${escapeHtml(name)}">${escapeHtml(name)}</strong>
-              <span title="${escapeHtml(identity)}">${escapeHtml(identity)}</span>
+            <div class="statistics-removed-heading">
+              <span class="statistics-removed-no">${displayNumber(index + 1)}</span>
+              <div class="statistics-removed-main">
+                <strong>${escapeHtml(name)}</strong>
+                <span>${escapeHtml(identity)}</span>
+              </div>
               ${row.nasName ? `<span class="member-nas-tag">${escapeHtml(row.nasName)}</span>` : ''}
             </div>
-            <div>
-              <span>Tanggal Cabut</span>
-              <strong>${escapeHtml(dateText(row.removedDate || row.removedAt || ''))}</strong>
-            </div>
-            <div>
-              <span>Paket</span>
-              <strong title="${escapeHtml(row.packageName || row.profileName || '-')}">${escapeHtml(row.packageName || row.profileName || '-')}</strong>
-            </div>
-            <div>
-              <span>Nominal</span>
-              <strong>${escapeHtml(rupiah(row.monthlyAmount || 0))}</strong>
-            </div>
-            <div>
-              <span>Alasan</span>
-              <strong title="${escapeHtml(row.reason || '-')}">${escapeHtml(row.reason || '-')}</strong>
-            </div>
-            <div>
-              <span>Oleh</span>
-              <strong title="${escapeHtml(stoppedBy)}">${escapeHtml(stoppedBy)}</strong>
-            </div>
-            <div class="statistics-removed-note">
-              <span>Catatan</span>
-              <strong title="${escapeHtml(note)}">${escapeHtml(note)}</strong>
-            </div>
+            <dl class="statistics-removed-details">
+              <div class="statistics-removed-date"><dt>Tanggal Cabut</dt><dd>${escapeHtml(dateText(row.removedDate || row.removedAt || ''))}</dd></div>
+              <div class="statistics-removed-amount"><dt>Nominal</dt><dd>${escapeHtml(rupiah(row.monthlyAmount || 0))}</dd></div>
+              <div class="statistics-removed-package"><dt>Paket</dt><dd>${escapeHtml(row.packageName || row.profileName || '-')}</dd></div>
+              <div class="statistics-removed-reason"><dt>Alasan</dt><dd>${escapeHtml(row.reason || '-')}</dd></div>
+              <div class="statistics-removed-by"><dt>Oleh</dt><dd>${escapeHtml(stoppedBy)}</dd></div>
+              ${note ? `<div class="statistics-removed-note"><dt>Catatan</dt><dd>${escapeHtml(note)}</dd></div>` : ''}
+            </dl>
           </article>
         `;
       }).join('')}
@@ -6852,8 +6838,10 @@ async function openStatisticsRemovedCustomersModal() {
   const nas = state.reportNas || 'all';
   const params = { period, nas, limit: 'all' };
   openModal('Pelanggan Cabut', '<div class="empty">Memuat pelanggan cabut...</div>', async () => false);
+  const loading = modalBody.firstElementChild;
   try {
     const payload = await api(`/api/reports/statistics/removed-customers?${queryString(params)}`);
+    if (!modal.open || modalBody.firstElementChild !== loading) return;
     const rows = Array.isArray(payload.rows) ? payload.rows : [];
     const summary = payload.summary || {};
     modalBody.innerHTML = `
@@ -6877,8 +6865,8 @@ async function openStatisticsRemovedCustomersModal() {
             <span class="muted">${escapeHtml(nas && nas !== 'all' ? 'Filter NAS aktif' : 'Semua NAS')}</span>
           </div>
           <div class="row-actions">
-            <button class="ghost-button compact" id="statisticsRemovedExcel" type="button">Download Excel</button>
-            <button class="ghost-button compact" id="statisticsRemovedPdf" type="button">Download PDF</button>
+            <button class="ghost-button compact" id="statisticsRemovedExcel" type="button" title="Download Excel"><i class="fa-solid fa-file-excel" aria-hidden="true"></i> Excel</button>
+            <button class="ghost-button compact" id="statisticsRemovedPdf" type="button" title="Download PDF"><i class="fa-solid fa-file-pdf" aria-hidden="true"></i> PDF</button>
           </div>
         </div>
         ${statisticsRemovedCustomerRowsMarkup(rows)}
@@ -6899,6 +6887,7 @@ async function openStatisticsRemovedCustomersModal() {
     });
     modalBody.querySelector('[data-close-statistics-removed]')?.addEventListener('click', () => modal.close());
   } catch (error) {
+    if (!modal.open || modalBody.firstElementChild !== loading) return;
     modalBody.innerHTML = `<div class="notice error">${escapeHtml(error.message || 'Data pelanggan cabut gagal dimuat')}</div>`;
   }
 }
@@ -10408,7 +10397,8 @@ function bindRequiredRadiusProfileWarning(selector, label = 'Radius') {
     }
     return true;
   };
-  select.addEventListener('change', () => {
+  select.addEventListener('change', (event) => {
+    if (event.detail?.nasSelection) return;
     if (radiusProfileMissing(select.value)) warn();
   });
   return warn;
@@ -10421,7 +10411,12 @@ function radiusProfileOptions(rows = []) {
       label: row.name,
       value: row.name,
       id: row.id || row.uuid || '',
+      nasId: row.nasId || '',
+      assignmentNasId: row.assignmentNasId || row.nasId || row.online?.nasId || row.onlineNasId || '',
       price: row.price || 0,
+      active: row.status !== 'disabled' && row.active !== false,
+      useMikrotikProfile: row.useMikrotikProfile === true,
+      mikrotikGroup: row.mikrotikGroup || '',
       onlineNasId: row.online?.nasId || row.onlineNasId || row.nasId || '',
       onlineNasName: row.online?.nasName || row.onlineNasName || row.nasName || ''
     }));
@@ -10499,8 +10494,8 @@ function profileAllowedForLockedNas(profile = {}, lockedNas = null) {
   const allowed = [lockedNas.id, lockedNas.value, lockedNas.ip, lockedNas.label]
     .map((value) => String(value || '').trim())
     .filter(Boolean);
-  const profileNas = String(profile.onlineNasId || profile.nasId || '').trim();
-  return !profileNas || allowed.includes(profileNas);
+  const profileNas = String(profile.assignmentNasId || profile.nasId || profile.onlineNasId || '').trim();
+  return !profileNas || profileNas === 'all' || allowed.includes(profileNas);
 }
 
 function radiusProfilesForLockedNas(options = {}, lockedNas = null) {
@@ -10527,21 +10522,42 @@ function resellerNasTargetField(inputName = 'nasId', nasOptions = [], selected =
   `;
 }
 
-function bindResellerOperationNasProfile(options = {}, initialProfile = '') {
-  if (state.auth?.role !== 'reseller_voucher') return;
-  const nasSelect = modalBody.querySelector('[data-reseller-operation-nas]');
+function bindRadiusUserProfileNas(options = {}, user = null, initialProfile = '') {
+  const nasSelect = modalBody.querySelector('[name="nasId"], [name="nas"], [name="routerNas"]');
   const profileSelect = modalBody.querySelector('select[name="profile"]');
   if (!nasSelect || !profileSelect) return;
-  const allowedNas = currentUserLockedNasOptions(options.nas || []);
+  const reseller = state.auth?.role === 'reseller_voucher';
+  const allowedNas = reseller ? currentUserLockedNasOptions(options.nas || []) : options.nas || [];
+  const findNas = value => value ? allowedNas.find(nas => [nas.id, nas.value, nas.ip, ...(nas.aliases || [])].some(key => key && String(key) === String(value))) : null;
+  const originalNas = user ? findNas(user.nasId || user.nasIpAddress || user.nasIp || user.nas) : null;
+  const originalProfile = user?.profileId || (options.profiles || []).find(p => p.value === (user?.profile || initialProfile))?.id || '';
+  const profiles = [...(options.profiles || [])];
+  const legacyOnly = Boolean(originalProfile && !profiles.some(profile => profile.id === originalProfile));
+  if (legacyOnly) {
+    profiles.push({ id: originalProfile, value: user.profile || user.profileName || originalProfile, label: user.profile || user.profileName || originalProfile });
+  }
+  profileSelect.required = !user || Boolean(originalProfile);
+  if (user && originalNas && !nasSelect.value) {
+    const preferred = [...(nasSelect.options || [])].find(option => findNas(option.value)?.id === originalNas.id);
+    if (preferred) nasSelect.value = preferred.value;
+  }
+  let first = true;
   const sync = (notify = false) => {
-    const selectedNas = allowedNas.find((nas) => [nas.id, nas.value, nas.ip].some((value) => String(value || '') === String(nasSelect.value || '')));
-    const profileRows = selectedNas ? radiusProfilesForLockedNas(options, selectedNas) : [];
-    const preferred = profileRows.some((profile) => String(profile.value) === String(profileSelect.value || initialProfile))
-      ? (profileSelect.value || initialProfile)
-      : '';
-    profileSelect.innerHTML = radiusOptionTags(profileRows, preferred, 'Pilih Profile');
-    profileSelect.disabled = !selectedNas;
-    if (notify) profileSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    const selectedNas = findNas(nasSelect.value);
+    const profileRows = profiles.filter(profile => {
+      if (legacyOnly && profile.id === originalProfile) return Boolean(user && selectedNas?.id === originalNas?.id);
+      if (user && profile.id === originalProfile && selectedNas?.id === originalNas?.id) return true;
+      if (profile.active === false) return false;
+      if (reseller) return Boolean(selectedNas && profileAllowedForLockedNas(profile, selectedNas));
+      const lockedNasId = profile.assignmentNasId || profile.nasId || profile.onlineNasId || '';
+      return !lockedNasId || lockedNasId === 'all' || lockedNasId === selectedNas?.id;
+    });
+    const current = first && user ? originalProfile : profileSelect.value || (first ? initialProfile : '');
+    const preferred = profileRows.find(p => p.id === current) || profileRows.find(p => p.value === current);
+    profileSelect.innerHTML = radiusOptionTags(profileRows.map(p => ({ ...p, value: p.id || p.value })), preferred?.id || preferred?.value || '', 'Pilih Profile');
+    profileSelect.disabled = reseller && !selectedNas;
+    first = false;
+    if (notify) profileSelect.dispatchEvent(new CustomEvent('change', { bubbles: true, detail: { nasSelection: true } }));
   };
   nasSelect.addEventListener('change', () => sync(true));
   sync();
@@ -10625,7 +10641,7 @@ function pruneRadiusUsernameCheckCache(now = Date.now()) {
 async function loadRadiusOptions(section = 'ppp', options = {}) {
   const cacheKey = section === 'hotspot' ? 'hotspot' : 'ppp';
   const cached = radiusOptionsCache.get(cacheKey);
-  if (!options.refresh && cached && (Date.now() - cached.time) < RADIUS_OPTIONS_CACHE_TTL_MS) {
+  if (!options.refresh && !options.fresh && cached && (Date.now() - cached.time) < RADIUS_OPTIONS_CACHE_TTL_MS) {
     return cached.value;
   }
   const profilePath = section === 'hotspot' ? '/api/radius/hotspot' : '/api/radius/ppp-dhcp';
@@ -12241,6 +12257,7 @@ function radiusUserRows(rows = [], type = 'ppp', writeAllowed = false, startNo =
       </td>
       <td>
         <strong>${escapeHtml(row.profile || '-')}</strong>
+        ${!hotspotUsers && row.boosterEnabled ? `<div class="radius-booster-tag"><span class="badge">Booster</span> ${escapeHtml(row.boosterProfile || '-')}</div>` : ''}
         ${(row.createdByName || row.createdByUsername) ? `<div class="muted">Dibuat oleh ${escapeHtml(row.createdByName || row.createdByUsername)}</div>` : ''}
       </td>
       <td>
@@ -12318,6 +12335,7 @@ function radiusProfileRows(rows = [], type = 'ppp', writeAllowed = false) {
     <tr>
       <td>
         <strong>${escapeHtml(row.name || '-')}</strong>
+        <div class="muted">NAS: ${escapeHtml(row.assignmentNasName || row.nasName || (row.assignmentNasId || row.nasId ? 'NAS tidak tersedia' : 'Semua NAS'))}</div>
         <div class="muted">${row.useMikrotikProfile ? `MikroTik: ${escapeHtml(row.mikrotikGroup || '-')}` : 'Limit manual'}</div>
         ${type === 'hotspot' ? `<div class="muted">Validity ${escapeHtml(row.validity || '-')} · Quota ${escapeHtml(row.quota || '-')} · Shared ${escapeHtml(row.sharedUsers || 1)}</div>` : ''}
       </td>
@@ -12851,6 +12869,7 @@ function radiusMemberFieldsMarkup(options = {}) {
         <div><span>Type</span><strong data-radius-review="type">-</strong></div>
         <div><span>Username / MAC</span><strong data-radius-review="username">-</strong></div>
         <div><span>Profile</span><strong data-radius-review="profile">-</strong></div>
+        <div><span>Booster</span><strong data-radius-review="booster">No</strong></div>
         <div><span>NAS</span><strong data-radius-review="nas">-</strong></div>
         <div><span>Nama Member</span><strong data-radius-review="memberName">-</strong></div>
         <div><span>WhatsApp</span><strong data-radius-review="phone">-</strong></div>
@@ -12916,6 +12935,10 @@ function radiusPppUserFormBody(user = null, options = {}) {
       <input name="macAddress" value="${escapeHtml(user?.macAddress || '')}" autocomplete="off" placeholder="Untuk DHCP">
     </label>
     <label class="field">
+      <span>NAS</span>
+      <select name="nas">${radiusOptionTags((options.nas || []).map((item) => ({ label: item.label, value: item.ip })), selectedNas, 'All')}</select>
+    </label>
+    <label class="field">
       <span>Profile</span>
       <select name="profile" id="radiusPppProfile" ${user ? '' : 'required'}>${radiusOptionTags(options.profiles || [], user?.profile || selectedProfile, 'None')}</select>
     </label>
@@ -12926,13 +12949,19 @@ function radiusPppUserFormBody(user = null, options = {}) {
       </label>
     ` : ''}
     <label class="field">
-      <span>NAS</span>
-      <select name="nas">${radiusOptionTags((options.nas || []).map((item) => ({ label: item.label, value: item.ip })), selectedNas, 'All')}</select>
-    </label>
-    <label class="field">
       <span>IP Address</span>
       <input name="ipAddress" value="${escapeHtml(user?.staticIp || '')}" autocomplete="off" placeholder="Kosongkan untuk IP dinamis dari pool/profile">
     </label>
+    <div class="field full radius-booster-fields">
+      <label class="field checkbox-field">
+        <input name="boosterEnabled" type="checkbox" value="true" ${user?.boosterEnabled === true ? 'checked' : ''}>
+        <span>Aktifkan Booster</span>
+      </label>
+      <label class="field" data-radius-booster-choice ${user?.boosterEnabled === true ? '' : 'hidden'}>
+        <span>Profil Booster</span>
+        <select name="boosterProfileId" aria-label="Profil Booster"></select>
+      </label>
+    </div>
     <label class="field">
       <span>Service Name</span>
       <input name="service" value="${escapeHtml(user?.serviceName || '')}" autocomplete="off" placeholder="Any">
@@ -13044,7 +13073,7 @@ function radiusHotspotUserFormBody(user = null, options = {}) {
   `;
 }
 
-function radiusProfileFormBody(profile = null, type = 'ppp') {
+function radiusProfileFormBody(profile = null, type = 'ppp', nasOptions = []) {
   const hotspot = type === 'hotspot';
   const useMikrotikProfile = profile?.useMikrotikProfile === true || (Boolean(profile?.mikrotikGroup) && !profile?.rateLimit);
   const queueType = profile?.queueType || '';
@@ -13068,6 +13097,10 @@ function radiusProfileFormBody(profile = null, type = 'ppp') {
       <label class="field">
         <span>Nama Profile</span>
         <input name="name" value="${escapeHtml(profile?.name || '')}" autocomplete="off" required>
+      </label>
+      <label class="field">
+        <span>Kunci NAS</span>
+        <select name="nasId" aria-label="Kunci NAS">${radiusOptionTags(nasOptions.map(nas => ({ value: nas.id, label: nas.label })), profile?.nasId || profile?.assignmentNasId || '', 'Semua NAS')}</select>
       </label>
       <label class="field checkbox-field">
         <input name="useMikrotikProfile" id="radiusProfileUseMikrotik" type="checkbox" value="true" ${useMikrotikProfile ? 'checked' : ''}>
@@ -13239,15 +13272,46 @@ function bindRadiusAutoPppCredentials() {
   sync();
 }
 
+function bindRadiusPppBooster(options, user) {
+  const form = modal.querySelector('.modal-frame');
+  const enabled = form.querySelector('[name="boosterEnabled"]');
+  const select = form.querySelector('[name="boosterProfileId"]');
+  if (!enabled || !select) return;
+  const profile = form.querySelector('[name="profile"]');
+  const nas = form.querySelector('[name="nas"]');
+  const ip = form.querySelector('[name="ipAddress"]');
+  let selected = user?.boosterProfileId || '';
+  const sync = () => {
+    if (select.value) selected = select.value;
+    const main = (options.profiles || []).find(p => p.value === profile.value || p.id === profile.value);
+    const target = (options.nas || []).find(n => n.ip === nas.value || n.id === nas.value || n.value === nas.value);
+    const profiles = (options.profiles || []).filter(p => p.active !== false && p.useMikrotikProfile && p.mikrotikGroup
+      && p.id !== main?.id && (!p.nasId || p.nasId === 'all' || p.nasId === target?.id
+        || user?.boosterEnabled === true && p.id === user.boosterProfileId && target?.id === user.nasId));
+    select.innerHTML = '<option value="">Pilih profil booster</option>' + profiles.map(p => `<option value="${escapeHtml(p.id)}" ${selected === p.id ? 'selected' : ''}>${escapeHtml(p.label)}</option>`).join('');
+    form.querySelector('[data-radius-booster-choice]').hidden = !enabled.checked;
+    select.disabled = !enabled.checked;
+    select.required = enabled.checked;
+    select.setCustomValidity(enabled.checked && !target ? 'Pilih NAS tujuan booster.' : '');
+    ip?.setCustomValidity(enabled.checked && ip.value.trim() ? 'Kosongkan IP statis untuk memakai pool booster.' : '');
+  };
+  select.addEventListener('change', () => { selected = select.value; });
+  for (const el of [enabled, profile, nas]) el?.addEventListener('change', sync);
+  ip?.addEventListener('input', sync);
+  sync();
+}
+
 async function openRadiusPppUserModal(user = null) {
   const [options, billingPayload] = await Promise.all([
-    loadRadiusOptions('ppp'),
+    loadRadiusOptions('ppp', { fresh: true }),
     api('/api/billing/settings').catch(() => ({ settings: {} }))
   ]);
   options.billing = billingPayload.settings || {};
   openModal(user ? 'Edit User PPP-DHCP' : 'Tambah User PPP-DHCP', radiusPppUserFormBody(user, options), async (payload, form, setProgress = () => {}) => {
     setProgress('Validasi data pelanggan...');
     const type = String(payload.type || '').toLowerCase();
+    if (payload.boosterEnabled && !payload.boosterProfileId) throw new Error('Pilih profil booster.');
+    if (payload.boosterEnabled && String(payload.ipAddress || '').trim()) throw new Error('Kosongkan IP statis sebelum memakai pool booster.');
     if (!user && payload.addToMember && typeof form?._radiusPppWizardFinalize === 'function') {
       if (!form._radiusPppWizardFinalize()) {
         throw new Error('Selesaikan wizard sampai Review sebelum menyimpan user dan member');
@@ -13322,6 +13386,9 @@ async function openRadiusPppUserModal(user = null) {
       body: JSON.stringify(payload)
     });
     const memberCode = result.member?.code || result.member?.accountId || payload.memberCode || '';
+    if (result.boosterChanged && user && result.coa?.ok === false) {
+      setToast('Booster tersimpan, tetapi reconnect belum berhasil. Periksa sesi user sebelum mencoba lagi.');
+    } else
     setToast(user
       ? (result.memberProfileSync?.changed
         ? `User PPP-DHCP diperbarui. Member ikut sinkron ke ${result.memberProfileSync.nextPackageName || 'profil baru'}`
@@ -13332,6 +13399,8 @@ async function openRadiusPppUserModal(user = null) {
   });
   bindRequiredRadiusProfileWarning('#radiusPppProfile', 'PPP-DHCP');
   bindRadiusPppTypeFields();
+  bindRadiusUserProfileNas(options, user);
+  bindRadiusPppBooster(options, user);
   if (!user) {
     bindMemberAddonRows(modal.querySelector('.modal-frame'), []);
     bindRadiusMemberFields(options);
@@ -13438,6 +13507,7 @@ function bindRadiusPppWizard() {
     reviewValue('type', type);
     reviewValue('username', username);
     reviewValue('profile', selectedText('select[name="profile"]'));
+    reviewValue('booster', modalBody.querySelector('[name="boosterEnabled"]')?.checked ? selectedText('select[name="boosterProfileId"]') : 'No');
     reviewValue('nas', selectedText('select[name="nas"]'));
     reviewValue('memberName', modalBody.querySelector('input[name="memberName"]')?.value.trim() || '-');
     reviewValue('phone', modalBody.querySelector('input[name="memberPhone"]')?.value.trim() || '-');
@@ -13876,7 +13946,7 @@ function bindRadiusMemberFields(options = {}) {
   };
   const profilePrice = () => {
     const selected = String(profileSelect?.value || '');
-    const profile = profiles.find((item) => String(item.value || item.label || '') === selected);
+    const profile = profiles.find((item) => String(item.id || '') === selected || String(item.value || item.label || '') === selected);
     return profile?.price || '';
   };
   const syncProfilePrice = () => {
@@ -14083,7 +14153,7 @@ function bindRadiusHotspotPaymentFields(options = {}) {
   const profiles = options.profiles || [];
   const priceForProfile = () => {
     const selected = String(profileSelect.value || '');
-    const profile = profiles.find((item) => String(item.value || item.label || item.id || '') === selected);
+    const profile = profiles.find((item) => String(item.id || '') === selected || String(item.value || item.label || '') === selected);
     return profile?.price || '';
   };
   const sync = () => {
@@ -14117,7 +14187,8 @@ function bindRadiusHotspotPaymentFields(options = {}) {
 async function openRadiusProfileModal(type = 'ppp', profile = null) {
   const section = type === 'hotspot' ? 'hotspot' : 'ppp-dhcp';
   const label = type === 'hotspot' ? 'Hotspot' : 'PPP-DHCP';
-  openModal(profile ? `Edit Profile ${label}` : `Tambah Profile ${label}`, radiusProfileFormBody(profile, type), async (payload) => {
+  const nasOptions = await loadRadiusNasOptions();
+  openModal(profile ? `Edit Profile ${label}` : `Tambah Profile ${label}`, radiusProfileFormBody(profile, type, nasOptions), async (payload) => {
     await api(profile ? `/api/radius/${section}/profiles/${encodeURIComponent(profile.id)}` : `/api/radius/${section}/profiles`, {
       method: profile ? 'PUT' : 'POST',
       body: JSON.stringify(payload)
@@ -14157,7 +14228,7 @@ function bindRadiusProfileModeFields() {
 }
 
 async function openRadiusHotspotUserModal(user = null) {
-  const options = await loadRadiusOptions('hotspot');
+  const options = await loadRadiusOptions('hotspot', { fresh: true });
   openModal(user ? 'Edit User Hotspot' : 'Tambah User Hotspot', radiusHotspotUserFormBody(user, options), async (payload) => {
     if (!user && radiusProfileMissing(payload.profile || payload.profileId)) {
       throw new Error('Profile Hotspot wajib dipilih, tidak boleh None');
@@ -14173,7 +14244,7 @@ async function openRadiusHotspotUserModal(user = null) {
     renderRadiusHotspot({ refresh: true });
   });
   bindRequiredRadiusProfileWarning('#radiusHotspotProfile', 'Hotspot');
-  bindResellerOperationNasProfile(options, user?.profile || user?.profileName || '');
+  bindRadiusUserProfileNas(options, user, user?.profile || user?.profileName || '');
   bindRadiusHotspotPaymentFields(options);
 }
 
@@ -14228,7 +14299,7 @@ function radiusHotspotVoucherFormBody(options = {}) {
 }
 
 async function openRadiusHotspotVoucherModal() {
-  const options = await loadRadiusOptions('hotspot');
+  const options = await loadRadiusOptions('hotspot', { fresh: true });
   openModal('Generate Voucher Hotspot', radiusHotspotVoucherFormBody(options), async (payload) => {
     const result = await api('/api/radius/hotspot/users/generate', {
       method: 'POST',
@@ -14237,7 +14308,7 @@ async function openRadiusHotspotVoucherModal() {
     setToast(`Generate voucher selesai: ${displayNumber(result.created || 0)} voucher`);
     renderRadiusHotspot({ refresh: true });
   });
-  bindResellerOperationNasProfile(options);
+  bindRadiusUserProfileNas(options);
 }
 
 function radiusHotspotTemplateFormBody(template = {}) {
@@ -24777,9 +24848,9 @@ function wahaStatusCard(result = {}) {
     return `
       <div class="wa-gateway-status-grid">
         <div class="wa-gateway-status-field"><span>Status</span><strong class="negative">Offline</strong></div>
-        <div class="wa-gateway-status-field wide"><span>Jid</span><strong>-</strong></div>
-        <div class="wa-gateway-status-field"><span>Name</span><strong>-</strong></div>
-        <div class="wa-gateway-status-field action"><span>Action</span>${connectAction}</div>
+        <div class="wa-gateway-status-field wide"><span>Nomor WhatsApp</span><strong>-</strong></div>
+        <div class="wa-gateway-status-field"><span>Nama</span><strong>-</strong></div>
+        <div class="wa-gateway-status-field action"><span>Aksi</span>${connectAction}</div>
       </div>
       <div class="muted clamp-2">${escapeHtml(result.error)}</div>
     `;
@@ -24790,10 +24861,10 @@ function wahaStatusCard(result = {}) {
   return `
     <div class="wa-gateway-status-grid">
       <div class="wa-gateway-status-field"><span>Status</span><strong class="${profile.online ? 'positive' : 'negative'}">${escapeHtml(profile.online && result.enabled === false ? 'Terhubung, belum diaktifkan' : profile.status)}</strong></div>
-      <div class="wa-gateway-status-field wide"><span>Jid</span><strong>${escapeHtml(profile.jid)}</strong></div>
-      <div class="wa-gateway-status-field"><span>Name</span><strong>${escapeHtml(profile.name)}</strong></div>
-      <div class="wa-gateway-status-field action"><span>Action</span>${recoveryRunning ? connectAction : profile.online
-        ? (result.enabled === false ? '<strong class="positive">Siap disimpan</strong>' : can('wa-gateway:manage') ? '<button class="danger-button compact" id="wahaLogout" type="button">Logout</button>' : '<strong class="positive">Terhubung</strong>')
+      <div class="wa-gateway-status-field wide"><span>Nomor WhatsApp</span><strong>${escapeHtml(profile.jid)}</strong></div>
+      <div class="wa-gateway-status-field"><span>Nama</span><strong>${escapeHtml(profile.name)}</strong></div>
+      <div class="wa-gateway-status-field action"><span>Aksi</span>${recoveryRunning ? connectAction : profile.online
+        ? (result.enabled === false ? '<strong class="positive">Siap disimpan</strong>' : can('wa-gateway:manage') ? '<button class="danger-button compact" id="wahaLogout" type="button">Keluar</button>' : '<strong class="positive">Terhubung</strong>')
         : connectAction}</div>
     </div>
   `;
@@ -24925,7 +24996,7 @@ function waGatewayTemplateModalBody(settings = {}, definitions = WA_BILLING_TEMP
     <div class="stack compact-stack wa-template-modal">
       <div class="wa-template-editor">
         <label class="field wa-template-picker">
-          <span>Type Template Message</span>
+          <span>Jenis pesan</span>
           <select id="waTemplateSectionSelect" name="_templateType">
           ${definitions.map((item, index) => `
             <option value="${escapeHtml(item.key)}" ${index === 0 ? 'selected' : ''}>${escapeHtml(item.label)}</option>
@@ -24944,7 +25015,7 @@ function waGatewayTemplateModalBody(settings = {}, definitions = WA_BILLING_TEMP
       </div>
       <div class="modal-actions">
         <button class="ghost-button" value="cancel" type="submit">Batal</button>
-        <button class="ghost-button" id="resetWaTemplates" type="button">Reset Default</button>
+        <button class="ghost-button" id="resetWaTemplates" type="button">Kembalikan Bawaan</button>
         <button class="button" type="submit">Simpan Template</button>
       </div>
     </div>
@@ -24954,27 +25025,16 @@ function waGatewayTemplateModalBody(settings = {}, definitions = WA_BILLING_TEMP
 function openWaGatewayTemplatesModal(settings = {}, options = {}) {
   const definitions = options.definitions || WA_BILLING_TEMPLATE_DEFINITIONS;
   const variables = options.variables || WA_INVOICE_VARIABLES;
-  const title = options.title || 'Templates';
+  const title = options.title || 'Template Tagihan';
   openModal(title, waGatewayTemplateModalBody(settings, definitions, variables), async (payload) => {
-    const templates = { ...(settings.templates || {}) };
+    const templates = {};
     for (const item of definitions) {
       templates[item.key] = payload[item.key] || '';
     }
     if(options.save){await options.save(templates);setToast('Template tiket tersimpan');return;}
     await api('/api/wa-gateway', {
       method: 'PUT',
-      body: JSON.stringify({
-        enabled: settings.enabled === true,
-        provider: settings.provider,
-        baseUrl: settings.baseUrl,
-        token: '',
-        sender: settings.sender,
-        minDelaySeconds: settings.minDelaySeconds,
-        maxPerBatch: settings.maxPerBatch,
-        quietStart: settings.quietStart,
-        quietEnd: settings.quietEnd,
-        templates
-      })
+      body: JSON.stringify({ templates })
     });
     setToast('Template WA tersimpan');
     renderWaGateway();
@@ -25010,10 +25070,10 @@ function waBroadcastModalBody(options = {}) {
       <label class="field">
         <span>Penerima</span>
         <select name="target">
-          <option value="all">All Member</option>
-          <option value="active">Active Member</option>
-          <option value="suspend">Suspend Member</option>
-          <option value="terminated">Terminated Member</option>
+          <option value="all">Semua pelanggan</option>
+          <option value="active">Pelanggan aktif</option>
+          <option value="suspend">Pelanggan isolir</option>
+          <option value="terminated">Pelanggan terminated</option>
         </select>
       </label>
       <label class="field">
@@ -25021,11 +25081,11 @@ function waBroadcastModalBody(options = {}) {
         <select name="nas">${radiusOptionTags(options.nas || [], 'all', 'Semua NAS')}</select>
       </label>
       <label class="field full">
-        <span>Subject</span>
-        <input name="subject" autocomplete="off" placeholder="Info gangguan / Maintenance / Tagihan">
+        <span>Judul</span>
+        <input name="subject" autocomplete="off" placeholder="Gangguan, pemeliharaan, atau tagihan">
       </label>
       <label class="field full">
-        <span>Text</span>
+        <span>Pesan</span>
         <textarea name="text" rows="6" required></textarea>
       </label>
     </div>
@@ -25056,7 +25116,7 @@ async function openWaBroadcastModal() {
 
 async function renderWaGateway() {
   if (!can('wa-gateway:manage')) return renderWaGatewayRecovery();
-  app.innerHTML = '<div class="empty">Memuat Whatsapp Gateway...</div>';
+  app.innerHTML = '<div class="empty">Memuat WhatsApp Gateway...</div>';
   const payload = await api(`/api/wa-gateway?${queryString({
     page: state.waMessagePage,
     limit: state.waMessageLimit
@@ -25075,17 +25135,16 @@ async function renderWaGateway() {
   state.waMessagePage = Number(pagination.page || 1);
   state.waMessageLimit = pagerLimitValue(pagination.limit || state.waMessageLimit || 10, 10);
   const waStartNo = ((state.waMessagePage - 1) * effectivePagerLimit(state.waMessageLimit, pagination.total || messages.length, 10)) + 1;
-  const selectedProvider = 'waha';
   app.innerHTML = `
     <div class="stack">
       <section class="form-panel">
         <div class="section-head">
-          <h2>Whatsapp Gateway</h2>
+          <h2>WhatsApp Gateway</h2>
         </div>
         <form id="waGatewayForm" class="form-grid">
           <label class="field checkbox-field">
             <input name="enabled" type="checkbox" value="true" ${settings.enabled ? 'checked' : ''}>
-            <span>Enable gateway</span>
+            <span>Aktifkan gateway</span>
           </label>
           <input name="provider" id="waGatewayProvider" type="hidden" value="waha">
           <input name="baseUrl" id="waGatewayBaseUrl" type="hidden" value="">
@@ -25093,7 +25152,7 @@ async function renderWaGateway() {
           <input name="sender" type="hidden" value="default">
           <input name="minDelaySeconds" type="hidden" value="${escapeHtml(settings.minDelaySeconds || 45)}">
           <input name="maxPerBatch" type="hidden" value="${escapeHtml(settings.maxPerBatch || 20)}">
-          <div class="field full wa-gateway-top-panel" id="wahaTopPanel" ${selectedProvider === 'waha' ? '' : 'hidden'}>
+          <div class="field full wa-gateway-top-panel" id="wahaTopPanel">
             <div class="wa-gateway-status-inline" id="wahaHeaderStatus">
               ${wahaStatusCard({ loading: true })}
             </div>
@@ -25108,7 +25167,7 @@ async function renderWaGateway() {
           <div class="field full">
             <span>Template pesan</span>
             <div class="row-actions">
-              <button class="ghost-button" id="openWaTemplates" type="button">Templates</button>
+              <button class="ghost-button" id="openWaTemplates" type="button">Template Tagihan</button>
               <button class="ghost-button" id="openWaHotspotTemplates" type="button">Template Hotspot</button>
               <button class="ghost-button" id="openWaTicketTemplates" type="button">Template Tiket</button>
               <button class="ghost-button" id="openWaBroadcast" type="button" ${settings.enabled === true ? '' : 'disabled'}>Broadcast</button>
@@ -25121,10 +25180,10 @@ async function renderWaGateway() {
       </section>
       <section class="section">
         <div class="section-head">
-          <h3>Pesan Terkirim</h3>
+          <h3>Riwayat Pesan</h3>
           <div class="row-actions wa-message-batch-actions" id="waMessageBatchActions" hidden>
-            <button class="ghost-button compact" id="waMessageBatchResend" type="button" ${settings.enabled === true ? '' : 'disabled'}>Resend</button>
-            <button class="danger-button compact" id="waMessageBatchDelete" type="button">Delete</button>
+            <button class="ghost-button compact" id="waMessageBatchResend" type="button" ${settings.enabled === true ? '' : 'disabled'}>Kirim Ulang</button>
+            <button class="danger-button compact" id="waMessageBatchDelete" type="button">Hapus</button>
           </div>
         </div>
         <div class="table-wrap wa-message-table-wrap">
@@ -25137,10 +25196,10 @@ async function renderWaGateway() {
                 </th>
                 <th>Waktu</th>
                 <th>Nomor Penerima</th>
-                  <th>Subject</th>
-                  <th>Text</th>
+                  <th>Judul</th>
+                  <th>Pesan</th>
                   <th>Status</th>
-                  <th>Action</th>
+                  <th>Aksi</th>
                 </tr>
               </thead>
             <tbody>${messages.length ? waMessageRows(messages, waStartNo, settings.enabled === true) : '<tr><td colspan="7">Belum ada pesan.</td></tr>'}</tbody>
@@ -25152,6 +25211,7 @@ async function renderWaGateway() {
   `;
   let wahaStatusLoaded = false;
   const checkbox = document.querySelector('#waGatewayForm input[name="enabled"]');
+  const form = checkbox.form;
   const saveButton = document.getElementById('waGatewaySave');
   const connection = { token: '', connected: false, saving: false, lastResult: { loading: true } };
   const connectionHeaders = () => connection.token ? { 'X-WA-Setup': connection.token } : {};
@@ -25162,6 +25222,7 @@ async function renderWaGateway() {
     saveButton.textContent = connection.saving ? 'Menyimpan...' : !dirty ? 'Tersimpan' : 'Simpan';
   };
   const drawConnection = result => {
+    if (!form.isConnected || document.getElementById('waGatewayForm') !== form) return;
     connection.lastResult = result;
     connection.connected = wahaIsOnline(result.status || {});
     const panel = document.getElementById('wahaHeaderStatus');
@@ -25177,9 +25238,8 @@ async function renderWaGateway() {
     drawConnection(connection.lastResult);
   });
   const loadWahaStatus = async ({ force = false } = {}) => {
-    const selected = normalizeWaProviderValue(document.getElementById('waGatewayProvider')?.value || selectedProvider);
     const statusPanel = document.getElementById('wahaHeaderStatus');
-    if (!statusPanel || selected !== 'waha') return;
+    if (!form.isConnected || !statusPanel || !form.contains(statusPanel)) return;
     if (wahaStatusLoaded && !force) return;
     const initialLoad = !wahaStatusLoaded;
     wahaStatusLoaded = true;
@@ -25187,35 +25247,14 @@ async function renderWaGateway() {
     if (initialLoad) drawConnection({ loading: true });
     try {
       const result = await api('/api/wa-gateway/waha/status', { timeoutMs: 8000, headers: connectionHeaders() });
-      if (normalizeWaProviderValue(document.getElementById('waGatewayProvider')?.value || selectedProvider) !== 'waha') return;
+      if (!statusPanel.isConnected || !form.isConnected) return;
       drawConnection(result);
     } catch (error) {
-      if (normalizeWaProviderValue(document.getElementById('waGatewayProvider')?.value || selectedProvider) !== 'waha') return;
+      if (!statusPanel.isConnected || !form.isConnected) return;
       drawConnection({ error: error.message || 'Gateway belum merespons.' });
     }
   };
-  const syncWaProviderUi = () => {
-    const selected = normalizeWaProviderValue(document.getElementById('waGatewayProvider')?.value || selectedProvider);
-    const wahaTopPanel = document.getElementById('wahaTopPanel');
-    const wahaStatusPanel = document.getElementById('wahaHeaderStatus');
-    const baseUrlField = document.getElementById('waGatewayBaseUrlField');
-    const tokenField = document.getElementById('waGatewayTokenField');
-    const senderField = document.getElementById('waGatewaySenderField');
-    const tokenInput = document.querySelector('#waGatewayForm input[name="token"]');
-    if (wahaTopPanel) wahaTopPanel.hidden = selected !== 'waha';
-    if (wahaStatusPanel) wahaStatusPanel.hidden = selected !== 'waha';
-    if (baseUrlField) baseUrlField.hidden = selected === 'waha';
-    if (tokenField) tokenField.hidden = selected === 'waha';
-    if (senderField) senderField.hidden = selected === 'waha';
-    if (tokenInput) tokenInput.placeholder = settings.tokenConfigured && selected !== 'waha' ? 'Tersimpan' : 'Token provider';
-    if (selected === 'waha') {
-      loadWahaStatus();
-    }
-  };
-  document.getElementById('waGatewayProvider')?.addEventListener('change', (event) => {
-    syncWaProviderUi();
-  });
-  syncWaProviderUi();
+  loadWahaStatus();
   document.getElementById('waGatewayForm')?.addEventListener('submit', async (event) => {
     event.preventDefault();
     syncSave();
@@ -25240,7 +25279,7 @@ async function renderWaGateway() {
         templates
       })
     });
-    setToast('Whatsapp Gateway tersimpan');
+    setToast('Pengaturan WhatsApp tersimpan.');
     renderWaGateway();
     } catch (error) {
       setToast(error.message || 'Pengaturan belum tersimpan.');
@@ -25401,7 +25440,7 @@ function watchWaGatewayStatus(refreshStatus) {
   let busy = false;
   const refresh = async () => {
     if (!panel.isConnected) { stop(); return; }
-    if (document.hidden || busy || panel.querySelector('[aria-busy="true"]')) return;
+    if (document.hidden || busy) return;
     busy = true;
     try { await refreshStatus(); } finally { busy = false; }
   };
@@ -25429,8 +25468,8 @@ function bindWaConnectionActions(refreshStatus, control = {}) {
     connecting = true;
     try {
       if (logoutButton) {
-        button.textContent = 'Logout...';
-        if (resultEl) resultEl.innerHTML = '<div class="empty compact">Logout Whatsapp Gateway...</div>';
+        button.textContent = 'Memutus tautan...';
+        if (resultEl) resultEl.innerHTML = '<div class="empty compact">Memutus tautan WhatsApp...</div>';
         const result = await api('/api/wa-gateway/waha/logout', { method: 'POST', body: JSON.stringify({}) });
         if (resultEl) resultEl.innerHTML = `<div class="notice"><strong>Gateway logout</strong><span>${escapeHtml(wahaStatusLabel(result.status) || 'Session dihentikan')}</span></div>`;
       } else {

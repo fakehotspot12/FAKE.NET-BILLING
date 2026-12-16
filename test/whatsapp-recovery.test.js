@@ -273,6 +273,92 @@ test('automatic recovery leaves online and waiting-for-QR sessions alone', async
   }
 });
 
+test('automatic recovery checks QR image readiness before declaring the gateway ready', async () => {
+  let available = false;
+  const { recovery, state, advance } = harness('SCAN_QR_CODE', {
+    qrReady: async () => available,
+    restartService: async () => { state.serviceCalls++; available = true; }
+  });
+  const enabled = { ...settings, enabled: true };
+  assert.equal((await recovery.observe(enabled)).observing, true);
+  advance(60000);
+  assert.equal((await recovery.observe(enabled)).accepted, true);
+  await recovery.waitForIdle(enabled);
+  assert.equal(state.serviceCalls, 1);
+  assert.equal(recovery.status(enabled).phase, 'qr');
+  advance(60000);
+  assert.equal((await recovery.observe(enabled)).ready, true);
+  assert.equal(state.serviceCalls, 1);
+});
+
+test('QR authentication failures never cause automatic service restarts', async () => {
+  const { recovery, state, advance } = harness('SCAN_QR_CODE', {
+    qrReady: async () => { throw Object.assign(Error('private token'), { status: 403 }); }
+  });
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await recovery.observe({ ...settings, enabled: true })).reason, 'authentication');
+    advance(60000);
+  }
+  assert.equal(state.serviceCalls + state.sessionCalls, 0);
+});
+
+test('the visible gateway panel keeps polling during automatic recovery and stops when detached', async () => {
+  const script = fs.readFileSync(path.join(__dirname, '../public/app.js'), 'utf8');
+  const code = script.slice(script.indexOf('function watchWaGatewayStatus('), script.indexOf('function bindWaConnectionActions('));
+  const panel = { isConnected: true, querySelector: () => ({ getAttribute: () => 'true' }) };
+  let tick, refreshes = 0, cleared = 0;
+  const listeners = new Map();
+  const sandbox = {
+    document: { hidden: false, getElementById: () => panel, addEventListener: (key, fn) => listeners.set(key, fn), removeEventListener: key => listeners.delete(key) },
+    window: { addEventListener: (key, fn) => listeners.set(key, fn), removeEventListener: key => listeners.delete(key) },
+    setInterval: fn => { tick = fn; return 1; }, clearInterval: () => { cleared++; }
+  };
+  require('node:vm').runInNewContext(code + ';watchWaGatewayStatus(async () => { refreshes++; });', { ...sandbox, get refreshes() { return refreshes; }, set refreshes(value) { refreshes = value; } });
+  await tick(); assert.equal(refreshes, 1);
+  panel.isConnected = false; await tick();
+  assert.equal(refreshes, 1); assert.equal(cleared, 1); assert.equal(listeners.size, 0);
+});
+
+test('recovery stops after gateway credentials or activation change, including automatic recovery', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/server.js'), 'utf8');
+  const start = source.indexOf('  authorize: async (settings, actor) => {', source.indexOf('const waGatewayRecovery ='));
+  const end = source.indexOf('\n  onFinished:', start);
+  const code = '({' + source.slice(start, end) + '}).authorize';
+  const original = { ...settings, enabled: true, token: 'old-token', enabledSince: '2026-12-16T08:00:00Z' };
+  let current = { ...original };
+  const authorize = require('node:vm').runInNewContext(code, {
+    loadStore: async () => current, waConnectionSettings: data => data,
+    wahaBaseUrl: settings => settings.baseUrl, wahaSessionName: settings => settings.sender,
+    auth: { requestUser: () => ({ id: 'admin' }), hasPermission: () => true },
+    waSetupAllowed: () => false
+  });
+  for (const actor of [{ request: {} }, { username: 'wa-auto-recovery' }]) {
+    current = { ...original }; assert.equal(await authorize(original, actor), true);
+    current = { ...original, token: 'new-token' }; assert.equal(await authorize(original, actor), false);
+    current = { ...original, enabledSince: '2026-12-16T09:00:00Z' }; assert.equal(await authorize(original, actor), false);
+    current = { ...original, enabled: false }; assert.equal(await authorize(original, actor), false);
+  }
+});
+
+test('saving template edits never submits stale activation, connection, schedule or unrelated templates', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../public/app.js'), 'utf8');
+  const start = source.indexOf('function openWaGatewayTemplatesModal('), end = source.indexOf('function waBroadcastModalBody(', start);
+  let submit; const requests = [];
+  const definitions = [{ key: 'invoiceIssued', label: 'Tagihan' }];
+  const sandbox = {
+    WA_BILLING_TEMPLATE_DEFINITIONS: definitions, WA_INVOICE_VARIABLES: [],
+    waGatewayTemplateModalBody: () => '', openModal: (title, body, fn) => { submit = fn; },
+    modalBody: { querySelector: () => null, querySelectorAll: () => [] },
+    api: async (url, options) => requests.push({ url, body: JSON.parse(options.body) }),
+    setToast: () => {}, renderWaGateway: () => {}
+  };
+  const context = require('node:vm').createContext(sandbox);
+  require('node:vm').runInContext(source.slice(start, end), context);
+  context.openWaGatewayTemplatesModal({ enabled: false, provider: 'waha', quietStart: '08:00', templates: { invoiceIssued: 'old', voucherIssued: 'old-voucher' } });
+  await submit({ invoiceIssued: 'new' });
+  assert.deepEqual(JSON.parse(JSON.stringify(requests)), [{ url: '/api/wa-gateway', body: { templates: { invoiceIssued: 'new' } } }]);
+});
+
 test('normal startup gets a two-minute grace before automatic recovery', async () => {
   const { recovery, state, advance } = harness('STARTING');
   const enabled = { ...settings, enabled: true };

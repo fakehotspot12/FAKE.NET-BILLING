@@ -214,6 +214,20 @@ tetap tersedia bagi petugas berwenang tanpa menghapus arsip yang sudah ada.
 
 Monitoring member PPP-DHCP memuat status pelanggan, status pembayaran, NAS, kontak, alamat, invoice, serta data pendukung untuk pekerjaan lapangan. Portal WifiKu dapat digunakan pelanggan untuk melihat pemakaian bulanan, redaman, dan aksi perangkat jika integrasi GenieACS aktif.
 
+### Booster Dan Pengunci Profil NAS
+
+Booster tersedia pada form tambah/edit user PPP-DHCP, default nonaktif. Pilih
+profil booster yang aktif dan tertaut ke profil MikroTik pada NAS tujuan.
+Profil teknis dan pool mengikuti booster; paket utama, harga, diskon, add-on,
+dan invoice tidak ikut berubah. Kosongkan IP statis bila ingin mengikuti pool
+booster. Isolir, terminated, dan akun nonaktif tetap mengikuti aturan billing.
+
+Pada profil PPP-DHCP maupun Hotspot, NAS dapat dibatasi agar form user hanya
+menawarkan profil yang sesuai. Profil tanpa pengunci tetap untuk semua NAS.
+Pengunci baru tidak memutus koneksi pelanggan lama; validasi berlaku ketika
+membuat user atau mengubah penetapan profil/NAS. Perubahan pengunci NAS saja
+tidak mengganti harga khusus pelanggan.
+
 ## Metode Pembayaran Member
 
 Billing member memakai kombinasi `Payment Type` dan `Billing Period`. Pilihan periode billing dibatasi berdasarkan tipe pembayaran agar skema tagihan tidak rancu.

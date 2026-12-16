@@ -10,6 +10,112 @@ const freeradiusSql = require('../src/freeradius-sql');
 const freeradiusSessions = require('../src/freeradius-sessions');
 const { createDefaultStore } = require('../src/store');
 
+function boosterFixture() {
+  const data=createDefaultStore();
+  data.radiusProfiles=[
+    {id:'main',name:'Basic',groupName:'Basic',serviceType:'pppoe',active:true,useMikrotikProfile:true,mikrotikGroup:'pool-basic',price:100000},
+    {id:'boost',name:'Fast',groupName:'Fast',serviceType:'pppoe',active:true,useMikrotikProfile:true,mikrotikGroup:'pool-fast',price:300000},
+    {id:'hotspot',serviceType:'hotspot',active:true,useMikrotikProfile:true,mikrotikGroup:'hotspot'},
+    {id:'manual',serviceType:'pppoe',active:true,rateLimit:'30M/30M'}
+  ];
+  data.radiusNas=[{id:'nas',name:'NAS',address:'192.0.2.10',secret:'unit',active:true}];
+  return data;
+}
+test('Hotspot online NAS binding also protects new manual assignments while existing users keep authenticating',()=>{
+ const data=boosterFixture(),profile=data.radiusProfiles.find(p=>p.id==='hotspot');
+ const legacy=freeradius.addRadiusUser(data,{username:'old-voucher',serviceType:'hotspot',profileId:profile.id,nasId:'other',paymentStatus:'paid'});
+ const before=freeradius.freeradiusRows(structuredClone(data));
+ data.settings.hotspotVoucherOnline={packages:{hotspot:{nasId:'nas',enabled:true}}};
+ assert.equal(freeradius.profileAssignmentNasId(data,profile),'nas');assert.deepEqual(freeradius.freeradiusRows(data),before);
+ for(const nasId of ['','other'])assert.throws(()=>freeradius.addRadiusUser(data,{username:'new-voucher',serviceType:'hotspot',profileId:profile.id,nasId}),/NAS/);
+ freeradius.updateRadiusUser(data,legacy.id,{...legacy,note:'updated'});assert.equal(legacy.nasId,'other');
+ assert.equal(freeradius.addRadiusUser(data,{username:'new-voucher',serviceType:'hotspot',profileId:profile.id,nasId:'nas'}).nasId,'nas');
+});
+test('profile NAS locks are optional, validated and preserved on profile updates',()=>{
+ const data=boosterFixture();data.radiusNas.push({id:'other',name:'Other',address:'192.0.2.11',secret:'unit',active:true});
+ const open=freeradius.addProfile(data,{name:'Open',serviceType:'pppoe',price:120000});assert.equal(open.nasId,'');
+ const locked=freeradius.addProfile(data,{name:'Locked',serviceType:'pppoe',nasId:'nas',price:150000});assert.equal(locked.nasId,'nas');
+ assert.throws(()=>freeradius.addProfile(data,{name:'Bad',nasId:'absent'}),/NAS/);
+ freeradius.updateProfile(data,locked.id,{...locked,name:'Renamed'});assert.equal(locked.nasId,'nas');assert.equal(locked.price,150000);
+ const original=structuredClone(locked);assert.throws(()=>freeradius.updateProfile(data,locked.id,{...locked,nasId:'absent'}),/NAS/);assert.deepEqual(locked,original);
+ freeradius.updateProfile(data,locked.id,{...locked,nasId:'all'});assert.equal(locked.nasId,'');
+});
+test('new PPP and hotspot assignments reject a foreign or missing NAS before changing data',()=>{
+ for(const serviceType of ['pppoe','hotspot']){
+  const data=boosterFixture(),profile=data.radiusProfiles.find(p=>p.serviceType===serviceType);profile.nasId='nas';
+  for(const nasId of ['','other'])assert.throws(()=>freeradius.addRadiusUser(data,{username:'new',password:'unit',serviceType,profileId:profile.id,nasId}),/NAS/);
+  assert.equal(data.radiusUsers.length,0);
+  assert.equal(freeradius.addRadiusUser(data,{username:'new',password:'unit',serviceType,profileId:profile.id,nasId:'nas'}).profileId,profile.id);
+ }
+});
+test('assigning a profile lock leaves legacy network policy and booster intact until the user assignment changes',()=>{
+ const data=boosterFixture();data.radiusNas.push({id:'other',name:'Other',address:'192.0.2.11',secret:'unit',active:true});
+ const user=freeradius.addRadiusUser(data,{username:'legacy',password:'unit',profileId:'main',nasId:'other',boosterEnabled:true,boosterProfileId:'boost'});
+ const before=freeradius.freeradiusRows(structuredClone(data));
+ for(const id of ['main','boost']){const profile=data.radiusProfiles.find(p=>p.id===id);freeradius.updateProfile(data,id,{...profile,nasId:'nas'});}
+ assert.deepEqual(freeradius.freeradiusRows(data),before);
+ freeradius.updateRadiusUser(data,user.id,{...user,password:'updated'});assert.equal(user.password,'updated');assert.equal(user.nasId,'other');assert.equal(user.boosterEnabled,true);
+ const snapshot=structuredClone(user);assert.throws(()=>freeradius.updateRadiusUser(data,user.id,{...user,nasId:''}),/NAS/);assert.deepEqual(user,snapshot);
+ assert.throws(()=>freeradius.addRadiusUser(data,{username:'another',profileId:'manual',nasId:'other',boosterEnabled:true,boosterProfileId:'boost'}),/NAS/);
+});
+test('changing a hotspot profile lock protects enabled online packages and unfulfilled checkouts',()=>{
+ const data=boosterFixture(),profile=data.radiusProfiles.find(p=>p.id==='hotspot');
+ data.settings.hotspotVoucherOnline={packages:{hotspot:{enabled:true,nasId:'other'}}};
+ assert.throws(()=>freeradius.updateProfile(data,profile.id,{...profile,nasId:'nas'}),/online/);assert.equal(profile.nasId,undefined);
+ data.settings.hotspotVoucherOnline.packages.hotspot.enabled=false;
+ data.hotspotVoucherOrders=[{profileId:'hotspot',nasId:'other',status:'pending'}];
+ assert.throws(()=>freeradius.updateProfile(data,profile.id,{...profile,nasId:'nas'}),/pesanan/);
+ data.hotspotVoucherOrders[0].status='expired';freeradius.updateProfile(data,profile.id,{...profile,nasId:'nas'});assert.equal(profile.nasId,'nas');
+});
+test('PPP booster changes only the effective RADIUS group, never billing profile or another user',()=>{
+ const data=boosterFixture(),user=freeradius.addRadiusUser(data,{username:'one',password:'unit',profileId:'main',nasId:'nas',boosterEnabled:true,boosterProfileId:'boost'});
+ const other=freeradius.addRadiusUser(data,{username:'two',password:'unit',profileId:'main',nasId:'nas'});
+ assert.equal(user.profileId,'main');assert.equal(other.boosterEnabled,false);
+ assert.deepEqual(freeradius.freeradiusRows(data).radusergroup.map(row=>[row.username,row.groupname]),[['one','boost'],['two','main']]);
+ assert.equal(data.radiusProfiles[0].price,100000);
+ assert.equal(freeradius.effectiveRadiusProfile(data,user).mikrotikGroup,'pool-fast');
+ const next=freeradius.updateRadiusUser(data,user.id,{...user,boosterEnabled:false});
+ assert.equal(next.profileId,'main');assert.equal(next.boosterProfileId,'');
+ assert.equal(freeradius.effectiveRadiusProfile(data,next).mikrotikGroup,'pool-basic');
+});
+test('DHCP booster uses the same per-user policy and restricted states always win',()=>{
+ const data=boosterFixture(),user=freeradius.addRadiusUser(data,{username:'AA:BB:CC:DD:EE:FF',accessType:'DHCP',profileId:'main',nasId:'nas',boosterEnabled:true,boosterProfileId:'boost'});
+ assert.equal(freeradius.effectiveRadiusProfile(data,user).id,'boost');
+ Object.assign(data.settings.radius,{isolationPool:'expired',isolationMikrotikGroup:'isolated'});
+ for(const status of ['isolated','terminated','disabled','pending']){
+  user.status=status;
+  const rows=freeradius.freeradiusRows(data);
+  assert(!rows.radusergroup.some(r=>r.groupname==='boost'));
+  assert.equal(freeradius.effectiveRadiusProfile(data,user).id,'main');
+  if(['isolated','terminated'].includes(status))assert(rows.radreply.some(r=>r.attribute==='Framed-Pool'&&r.value==='expired'));
+ }
+});
+test('booster rejects invalid, inactive, foreign-service and unlinked profiles before mutating a user',()=>{
+ const data=boosterFixture(),base={username:'one',password:'unit',profileId:'main',nasId:'nas',boosterEnabled:true};
+ data.radiusProfiles.push({id:'off',serviceType:'pppoe',active:false,useMikrotikProfile:true,mikrotikGroup:'off'});
+ for(const id of ['','absent','main','hotspot','manual','off'])assert.throws(()=>freeradius.addRadiusUser(data,{...base,boosterProfileId:id}),/booster|Booster/);
+ assert.equal(data.radiusUsers.length,0);
+ assert.throws(()=>freeradius.addRadiusUser(data,{...base,boosterProfileId:'boost',staticIp:'192.0.2.5'}),/statis/);
+ assert.throws(()=>freeradius.addRadiusUser(data,{...base,boosterProfileId:'boost',nasId:''}),/NAS/);
+ data.radiusProfiles[1].nasId='other';
+ assert.throws(()=>freeradius.addRadiusUser(data,{...base,boosterProfileId:'boost'}),/NAS/);
+});
+test('failed booster update is atomic and a referenced booster profile cannot be disabled or deleted',()=>{
+ const data=boosterFixture(),user=freeradius.addRadiusUser(data,{username:'one',password:'unit',profileId:'main',nasId:'nas',boosterEnabled:true,boosterProfileId:'boost'});
+ const original=structuredClone(user);
+ assert.throws(()=>freeradius.updateRadiusUser(data,user.id,{...user,username:'changed',staticIp:'192.0.2.9'}),/statis/);
+ assert.deepEqual(user,original);
+ assert.throws(()=>freeradius.deleteProfile(data,'boost'),/booster/);
+ assert.throws(()=>freeradius.updateProfile(data,'boost',{name:'changed',active:false}),/booster/);
+ assert.equal(data.radiusProfiles.find(p=>p.id==='boost').active,true);
+});
+test('invalid legacy booster metadata fails closed to the base profile without touching source data',()=>{
+ const data=boosterFixture(),user=freeradius.addRadiusUser(data,{username:'one',profileId:'main',nasId:'nas'});
+ for(const values of [{boosterEnabled:true,boosterProfileId:'missing'},{boosterEnabled:'true',boosterProfileId:'boost'},{boosterEnabled:true,boosterProfileId:'boost',staticIp:'192.0.2.2'}]){
+  Object.assign(user,values);assert.equal(freeradius.effectiveRadiusProfile(data,user).id,'main');
+ }
+});
+
 test('installer disables unbounded FreeRADIUS detail accounting when SQL is enabled', () => {
   const installer = fs.readFileSync(path.join(__dirname, '..', 'install.sh'), 'utf8');
 
