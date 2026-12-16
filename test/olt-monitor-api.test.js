@@ -32,10 +32,10 @@ test('queued ONU API acknowledges while the terminal is open, scopes receipts an
  }finally{bridge.read=original.read;terminal.isOpen=original.isOpen;sessions.delete('admin');reset();}
 });
 function reset(){fixture=storeModule.createDefaultStore();fixture.users=auth.publicRoles().map(({value})=>({id:value,username:value,name:'Unit '+value,role:value,active:true}));fixture.monitoringTargets=[{id:'nas-a',name:'NAS-A',host:'192.0.2.10'},{id:'nas-b',name:'NAS-B',host:'192.0.2.11'}];saves=0;}
-async function request(role,method='GET',suffix='',body={},validCsrf=true,handler=handle,beforeBody){
+async function request(role,method='GET',suffix='',body={},validCsrf=true,handler=handle,beforeBody,extraHeaders={}){
  if(role&&!sessions.has(role))sessions.set(role,auth.createSession(fixture.users.find(row=>row.id===role||row.role===role)));
  const id=sessions.get(role),uri=suffix.startsWith('/api/')?suffix:'/api/monitoring/olt'+suffix,req=Readable.from((async function*(){if(beforeBody)await beforeBody();yield Buffer.from(JSON.stringify(body));})());req.method=method;req.url=uri;req.socket={remoteAddress:'127.0.0.1'};
- req.headers={host:'localhost:8891',origin:'http://localhost:8891','content-type':'application/json',...(id?{cookie:auth.SESSION_COOKIE+'='+id}:{}),'x-csrf-token':validCsrf?auth.csrfTokenForSessionId(id):'bad'};
+ req.headers={host:'localhost:8891',origin:'http://localhost:8891','content-type':'application/json',...(id?{cookie:auth.SESSION_COOKIE+'='+id}:{}),'x-csrf-token':validCsrf?auth.csrfTokenForSessionId(id):'bad',...extraHeaders};
  const res=apiResponse();await handler(req,res,new URL(uri,'http://localhost:8891'));return res;
 }
 function apiResponse(){return{writeHead(status,headers={}){this.status=status;this.headers=headers;},end(data){this.body=Buffer.isBuffer(data)?data:JSON.parse(data);}};}
@@ -462,6 +462,75 @@ test('disabled gateway rejects manual sends and broadcasts without mutating hist
  }
  assert.deepEqual(fixture.waMessages,original);
 });
+test('disabled WA blocks QR and start APIs while status does not contact the gateway',async t=>{
+ reset();fixture.settings.waGateway.enabled=false;
+ let calls=0;t.mock.method(global,'fetch',async()=>{calls++;throw Error('Must not call gateway');});
+ const before=structuredClone(fixture);
+ for(const [method,path,body] of [['GET','qr',{}],['POST','start',{}],['POST','recover',{}]]){
+   assert.equal((await request('admin',method,'/api/wa-gateway/waha/'+path,body)).status,403);
+ }
+ const status=await request('admin','GET','/api/wa-gateway/waha/status');
+ assert.equal(status.body.enabled,false);assert.equal(calls,0);assert.deepEqual(fixture,before);
+ assert.equal((await request('collector','POST','/api/wa-gateway/waha/recover',{prepare:true})).status,403);
+});
+
+test('WA setup is session-scoped, does not queue messages, and enables only after verified pairing and save',async t=>{
+ reset();fixture.settings.waGateway.enabled=false;
+ fixture.waMessages=[{id:'old-draft',type:'broadcast',status:'draft'}];
+ let online=true,qr=await require('qrcode').toDataURL('unit-test-only');
+ t.mock.method(global,'fetch',async(url,options={})=>{
+   assert.equal(options.method||'GET','GET');
+   const path=new URL(url).pathname;
+   if(path.includes('/auth/qr'))return Response.json({data:qr});
+   if(path.endsWith('/me'))return Response.json({});
+   assert.equal(path,'/api/sessions/default');
+   return Response.json({status:online?'WORKING':'SCAN_QR_CODE'});
+ });
+ assert.equal((await request('admin','PUT','/api/wa-gateway',{enabled:true})).status,400);
+ const prepared=await request('admin','POST','/api/wa-gateway/waha/recover',{prepare:true});
+ assert.equal(prepared.status,202);assert(prepared.body.setupToken);
+ const headers={'x-wa-setup':prepared.body.setupToken};
+ for(let i=0;i<10;i++){
+   await new Promise(resolve=>setImmediate(resolve));
+   const r=await request('admin','GET','/api/wa-gateway/waha/status',{},true,handle,undefined,headers);
+   if(!r.body.recovery.running)break;
+ }
+ assert.equal(fixture.settings.waGateway.enabled,false);
+ assert.deepEqual(fixture.waMessages,[{id:'old-draft',type:'broadcast',status:'draft'}]);
+ assert.equal((await request('secretary','GET','/api/wa-gateway/waha/qr',{},true,handle,undefined,headers)).status,403);
+ assert.equal((await request('admin','GET','/api/wa-gateway/waha/qr',{},true,handle,undefined,headers)).body.qr.connected,true);
+ online=false;
+ assert.equal((await request('admin','GET','/api/wa-gateway/waha/qr',{},true,handle,undefined,headers)).body.qr.data,qr);
+ qr='';
+ assert.equal((await request('admin','GET','/api/wa-gateway/waha/qr',{},true,handle,undefined,headers)).body.qr.pending,true);
+ assert.equal((await request('admin','PUT','/api/wa-gateway',{enabled:true},true,handle,undefined,headers)).status,400);
+ assert.equal(fixture.settings.waGateway.enabled,false);
+ online=true;
+ const saved=await request('admin','PUT','/api/wa-gateway',{enabled:true},true,handle,undefined,headers);
+ assert.equal(saved.status,200);assert.equal(fixture.settings.waGateway.enabled,true);
+ const savedCount=saves,activity=fixture.activity.length;
+ for(let i=0;i<3;i++)assert.equal((await request('admin','PUT','/api/wa-gateway',{enabled:true})).status,200);
+ assert.equal(saves,savedCount);assert.equal(fixture.activity.length,activity);
+ assert.deepEqual(fixture.waMessages,[{id:'old-draft',type:'broadcast',status:'draft'}]);
+});
+
+test('WA cancellation revokes setup and reconnect does not change enabled settings or waiting messages',async t=>{
+ reset();fixture.settings.waGateway.enabled=false;
+ t.mock.method(global,'fetch',async()=>Response.json({status:'WORKING'}));
+ const prepared=await request('admin','POST','/api/wa-gateway/waha/recover',{prepare:true});
+ await new Promise(resolve=>setImmediate(resolve));
+ const headers={'x-wa-setup':prepared.body.setupToken};
+ assert.equal((await request('admin','POST','/api/wa-gateway/waha/cancel-setup')).status,200);
+ assert.equal((await request('admin','GET','/api/wa-gateway/waha/qr',{},true,handle,undefined,headers)).status,403);
+ fixture.settings.waGateway.enabled=true;
+ fixture.waMessages=[{id:'waiting',status:'queued',type:'paymentPaid',attempts:2,queueRevision:3}];
+ const before=structuredClone({settings:fixture.settings,wa:fixture.waMessages});
+ const result=await request('admin','POST','/api/wa-gateway/waha/recover');
+ assert.equal(result.status,202);
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual({settings:fixture.settings,wa:fixture.waMessages},before);
+});
+
 test('manual resend cannot restore cancelled ticket messages, including mixed batch requests',async()=>{
  reset();fixture.waMessages=[{id:'cancelled-ticket',type:'oltTicket',status:'cancelled',queueRevision:3},{id:'invoice-message',type:'invoiceIssued',status:'failed',queueRevision:0}];
  fixture.settings.waGateway.enabled=true;

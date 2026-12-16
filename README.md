@@ -1762,6 +1762,20 @@ Mengaktifkan gateway tidak mengirim ulang draft lama atau mengejar jadwal
 notifikasi yang sudah lewat. Menonaktifkan gateway membatalkan pesan yang
 masih antre tanpa menghapus riwayatnya.
 
+Aktivasi pertama: centang **Enable gateway**, pilih **Tautkan WhatsApp**,
+scan QR bila diperlukan, lalu klik **Simpan** setelah terhubung. Mencentang
+saja belum mengaktifkan pengiriman. Izin penautan dibatasi pada sesi login
+dan kedaluwarsa setelah sepuluh menit. Jika dibatalkan atau sesi berakhir,
+tautkan kembali dari menu yang sama.
+
+Untuk gateway aktif yang terputus, gunakan **Hubungkan Ulang** tanpa
+menonaktifkan Enable. Pemulihan mengecek sesi dan ketersediaan gambar QR,
+lalu memulihkan layanan WhatsApp lokal bila macet. Tidak perlu restart VM,
+logout, atau menghapus sesi. Percobaan dibatasi dan memiliki jeda; kegagalan
+ditampilkan pada panel. Setelah tersambung, pesan dilanjutkan sesuai jeda
+pengiriman tanpa perlu Simpan lagi. Tombol **Tersimpan** terkunci jika tidak
+ada perubahan; permintaan simpan identik juga dilewati di backend.
+
 **Gateway aktif, tetapi WhatsApp belum tertaut:** pesan menunggu koneksi
 tanpa menghabiskan jatah percobaan kirim. OTP tetap dibatasi masa berlaku.
 Broadcast dikirim bertahap dengan jeda setelah 100 pengiriman. Pembayaran

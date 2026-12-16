@@ -24770,7 +24770,9 @@ function wahaProfile(status = {}, session = '') {
 
 function wahaStatusCard(result = {}) {
   const recoveryRunning = result.recovery?.running === true;
-  const connectAction = `<button class="button compact" id="wahaQrAction" type="button" ${recoveryRunning ? 'disabled aria-busy="true"' : ''}>${recoveryRunning ? 'Menghubungkan...' : 'Hubungkan Ulang'}</button>`;
+  const locked = result.canConnect === false || result.enabled === false && !result.preparing;
+  const phases = { checking: 'Memeriksa sesi', session: 'Memulihkan sesi', service: 'Memulihkan layanan', waiting: 'Menunggu layanan' };
+  const connectAction = `<button class="button compact" id="wahaQrAction" type="button" ${locked || recoveryRunning ? 'disabled' : ''} ${recoveryRunning ? 'aria-busy="true"' : ''}>${recoveryRunning ? (phases[result.recovery.phase] || 'Menghubungkan...') : result.enabled === false ? 'Tautkan WhatsApp' : 'Hubungkan Ulang'}</button>`;
   if (result.error) {
     return `
       <div class="wa-gateway-status-grid">
@@ -24782,22 +24784,22 @@ function wahaStatusCard(result = {}) {
       <div class="muted clamp-2">${escapeHtml(result.error)}</div>
     `;
   }
-  const profile = result.loading
+  const profile = locked && result.enabled === false ? { status: 'Nonaktif', online: false, jid: '-', name: '-' } : result.loading
     ? { status: 'Memeriksa...', online: false, jid: '-', name: '-' }
     : wahaProfile(result.status || {}, result.session || '');
   return `
     <div class="wa-gateway-status-grid">
-      <div class="wa-gateway-status-field"><span>Status</span><strong class="${profile.online ? 'positive' : 'negative'}">${escapeHtml(profile.status)}</strong></div>
+      <div class="wa-gateway-status-field"><span>Status</span><strong class="${profile.online ? 'positive' : 'negative'}">${escapeHtml(profile.online && result.enabled === false ? 'Terhubung, belum diaktifkan' : profile.status)}</strong></div>
       <div class="wa-gateway-status-field wide"><span>Jid</span><strong>${escapeHtml(profile.jid)}</strong></div>
       <div class="wa-gateway-status-field"><span>Name</span><strong>${escapeHtml(profile.name)}</strong></div>
       <div class="wa-gateway-status-field action"><span>Action</span>${recoveryRunning ? connectAction : profile.online
-        ? (can('wa-gateway:manage') ? '<button class="danger-button compact" id="wahaLogout" type="button">Logout</button>' : '<strong class="positive">Terhubung</strong>')
+        ? (result.enabled === false ? '<strong class="positive">Siap disimpan</strong>' : can('wa-gateway:manage') ? '<button class="danger-button compact" id="wahaLogout" type="button">Logout</button>' : '<strong class="positive">Terhubung</strong>')
         : connectAction}</div>
     </div>
   `;
 }
 
-function openWahaQrModal(qr = {}, onConnected = null) {
+function openWahaQrModal(qr = {}, onConnected = null, control = {}) {
   let stopped = false;
   let pollTimer = null;
   let closeTimer = null;
@@ -24805,6 +24807,8 @@ function openWahaQrModal(qr = {}, onConnected = null) {
   let qrBox = null;
   let statusEl = null;
   let lastImage = '';
+  let emptySince = Date.now();
+  let recoveryAttempted = false;
   const stopPolling = () => {
     stopped = true;
     requestController?.abort();
@@ -24823,7 +24827,7 @@ function openWahaQrModal(qr = {}, onConnected = null) {
     statusEl.innerHTML = `<strong>${escapeHtml(message)}</strong>`;
   };
   const checkConnected = async () => {
-    if (stopped || !modal.open || !qrBox?.isConnected) {
+    if (stopped || !modal.open || !qrBox?.isConnected || control.allowed?.() === false) {
       stopPolling();
       return;
     }
@@ -24831,8 +24835,8 @@ function openWahaQrModal(qr = {}, onConnected = null) {
     const timeout = setTimeout(() => requestController?.abort(), 15000);
     let connected = false;
     try {
-      const result = await api('/api/wa-gateway/waha/qr', { signal: requestController.signal });
-      if (stopped || !qrBox.isConnected || !modal.open) return;
+      const result = await api('/api/wa-gateway/waha/qr', { signal: requestController.signal, headers: control.headers?.() });
+      if (stopped || !qrBox.isConnected || !modal.open || control.allowed?.() === false) return;
       const current = result.qr || {};
       connected = current.connected === true || wahaIsOnline(current.status || {});
       if (!connected) {
@@ -24840,20 +24844,39 @@ function openWahaQrModal(qr = {}, onConnected = null) {
         if (imageKey && imageKey !== lastImage) {
           qrBox.innerHTML = wahaQrImage(current);
           lastImage = imageKey;
+          qrBox.querySelector('img')?.addEventListener('error', () => {
+            lastImage = ''; emptySince = Date.now() - 20000;
+            qrBox.innerHTML = '<div class="notice warning">QR belum tersedia.</div>';
+          }, { once: true });
         } else if (!imageKey && lastImage) {
           qrBox.innerHTML = wahaQrImage(current);
           lastImage = '';
         }
-        updateQrStatus(imageKey ? 'Scan QR melalui WhatsApp > Perangkat tertaut.' : (current.message || 'Menyiapkan QR otomatis...'));
+        if (imageKey) emptySince = Date.now();
+        if (!imageKey && Date.now() - emptySince >= 20000 && !recoveryAttempted) {
+          recoveryAttempted = true;
+          await api('/api/wa-gateway/waha/recover', { method: 'POST', headers: control.headers?.(), body: JSON.stringify({ prepare: control.preparing === true }), timeoutMs: 10000 });
+        }
+        if (!imageKey && Date.now() - emptySince >= 120000) {
+          updateQrStatus('QR belum tersedia. Tutup lalu klik Hubungkan Ulang untuk mencoba kembali.', 'warning');
+          stopPolling(); return;
+        }
+        updateQrStatus(imageKey ? 'Scan QR melalui WhatsApp > Perangkat tertaut.' : (current.message || 'Memulihkan QR...'));
         return;
       }
-      updateQrStatus('Berhasil terhubung. Popup akan ditutup otomatis.', 'positive');
-      setToast('Whatsapp Gateway sudah online');
+      updateQrStatus(control.preparing ? 'Terhubung. Klik Simpan untuk mengaktifkan gateway.' : 'Berhasil terhubung.', 'positive');
+      setToast(control.preparing ? 'WhatsApp tertaut. Simpan untuk mengaktifkan gateway.' : 'WhatsApp sudah terhubung.');
       closeTimer = setTimeout(() => {
         if (modal.open && qrBox.isConnected) modal.close();
       }, 1200);
       if (typeof onConnected === 'function') await onConnected({ ...result, status: current.status });
     } catch (error) {
+      if ([401, 403].includes(Number(error.status))) { updateQrStatus('Akses penautan berakhir. Tutup lalu tautkan kembali.', 'warning'); stopPolling(); return; }
+      if (Date.now() - emptySince >= 120000) { updateQrStatus('Gateway belum merespons. Tutup lalu coba Hubungkan Ulang.', 'warning'); stopPolling(); return; }
+      if (Date.now() - emptySince >= 20000 && !recoveryAttempted) {
+        recoveryAttempted = true;
+        await api('/api/wa-gateway/waha/recover', { method: 'POST', headers: control.headers?.(), body: JSON.stringify({ prepare: control.preparing === true }), timeoutMs: 10000 }).catch(() => {});
+      }
       if (!stopped && !connected && qrBox.isConnected) updateQrStatus(error.name === 'AbortError'
         ? 'Gateway belum merespons. Mencoba kembali otomatis...'
         : 'Koneksi gateway terputus. Mencoba kembali otomatis...', 'warning');
@@ -25092,7 +25115,7 @@ async function renderWaGateway() {
             </div>
           </div>
           <div class="modal-actions field full">
-            <button class="button" type="submit">Simpan Whatsapp Gateway</button>
+            <button class="button" id="waGatewaySave" type="submit" disabled>Tersimpan</button>
           </div>
         </form>
       </section>
@@ -25128,6 +25151,31 @@ async function renderWaGateway() {
     </div>
   `;
   let wahaStatusLoaded = false;
+  const checkbox = document.querySelector('#waGatewayForm input[name="enabled"]');
+  const saveButton = document.getElementById('waGatewaySave');
+  const connection = { token: '', connected: false, saving: false, lastResult: { loading: true } };
+  const connectionHeaders = () => connection.token ? { 'X-WA-Setup': connection.token } : {};
+  const syncSave = () => {
+    const dirty = checkbox.checked !== (settings.enabled === true);
+    const ready = !checkbox.checked || settings.enabled === true || connection.connected;
+    saveButton.disabled = connection.saving || !dirty || !ready;
+    saveButton.textContent = connection.saving ? 'Menyimpan...' : !dirty ? 'Tersimpan' : 'Simpan';
+  };
+  const drawConnection = result => {
+    connection.lastResult = result;
+    connection.connected = wahaIsOnline(result.status || {});
+    const panel = document.getElementById('wahaHeaderStatus');
+    if (!panel?.isConnected) return;
+    panel.innerHTML = wahaStatusCard({ ...result, enabled: settings.enabled === true, preparing: checkbox.checked, canConnect: checkbox.checked });
+    syncSave();
+  };
+  checkbox.addEventListener('change', () => {
+    if (!checkbox.checked && settings.enabled !== true) {
+      connection.token = '';
+      api('/api/wa-gateway/waha/cancel-setup', { method: 'POST', body: '{}' }).catch(() => {});
+    }
+    drawConnection(connection.lastResult);
+  });
   const loadWahaStatus = async ({ force = false } = {}) => {
     const selected = normalizeWaProviderValue(document.getElementById('waGatewayProvider')?.value || selectedProvider);
     const statusPanel = document.getElementById('wahaHeaderStatus');
@@ -25136,14 +25184,14 @@ async function renderWaGateway() {
     const initialLoad = !wahaStatusLoaded;
     wahaStatusLoaded = true;
     statusPanel.hidden = false;
-    if (initialLoad) statusPanel.innerHTML = wahaStatusCard({ loading: true });
+    if (initialLoad) drawConnection({ loading: true });
     try {
-      const result = await api('/api/wa-gateway/waha/status', { timeoutMs: 8000 });
+      const result = await api('/api/wa-gateway/waha/status', { timeoutMs: 8000, headers: connectionHeaders() });
       if (normalizeWaProviderValue(document.getElementById('waGatewayProvider')?.value || selectedProvider) !== 'waha') return;
-      statusPanel.innerHTML = wahaStatusCard(result);
+      drawConnection(result);
     } catch (error) {
       if (normalizeWaProviderValue(document.getElementById('waGatewayProvider')?.value || selectedProvider) !== 'waha') return;
-      statusPanel.innerHTML = wahaStatusCard({ error: error.message || 'WAHA tidak bisa diakses' });
+      drawConnection({ error: error.message || 'Gateway belum merespons.' });
     }
   };
   const syncWaProviderUi = () => {
@@ -25170,11 +25218,15 @@ async function renderWaGateway() {
   syncWaProviderUi();
   document.getElementById('waGatewayForm')?.addEventListener('submit', async (event) => {
     event.preventDefault();
+    syncSave();
+    if (saveButton.disabled) return;
     const raw = formData(event.currentTarget);
     if (settings.enabled === true && raw.enabled !== true &&
         !window.confirm('Nonaktifkan WhatsApp Gateway? Pesan yang masih antre akan dibatalkan.')) return;
-    await api('/api/wa-gateway', {
+    connection.saving = true; syncSave();
+    try { await api('/api/wa-gateway', {
       method: 'PUT',
+      headers: connectionHeaders(),
       body: JSON.stringify({
         enabled: raw.enabled === true,
         provider: raw.provider,
@@ -25183,13 +25235,16 @@ async function renderWaGateway() {
         sender: normalizeWaProviderValue(raw.provider) === 'waha' ? 'default' : raw.sender,
         minDelaySeconds: raw.minDelaySeconds,
         maxPerBatch: raw.maxPerBatch,
-        quietStart: raw.quietStart,
-        quietEnd: raw.quietEnd,
+        quietStart: settings.quietStart || '00:00',
+        quietEnd: settings.quietEnd || '23:59',
         templates
       })
     });
     setToast('Whatsapp Gateway tersimpan');
     renderWaGateway();
+    } catch (error) {
+      setToast(error.message || 'Pengaturan belum tersimpan.');
+    } finally { connection.saving = false; if (saveButton.isConnected) syncSave(); }
   });
   document.getElementById('openWaTemplates')?.addEventListener('click', () => openWaGatewayTemplatesModal(settings));
   document.getElementById('openWaTicketTemplates')?.addEventListener('click',async()=>{
@@ -25308,7 +25363,13 @@ async function renderWaGateway() {
     state.waMessagePage = page;
   }, renderWaGateway, 10);
   updateWaMessageBatchActions();
-  bindWaConnectionActions(() => loadWahaStatus({ force: true }));
+  bindWaConnectionActions(() => loadWahaStatus({ force: true }), {
+    allowed: () => checkbox.checked,
+    preparing: settings.enabled !== true,
+    headers: connectionHeaders,
+    setToken: token => { connection.token = token; },
+    draw: drawConnection
+  });
   watchWaGatewayStatus(() => loadWahaStatus({ force: true }));
 }
 
@@ -25355,14 +25416,14 @@ function watchWaGatewayStatus(refreshStatus) {
   window.addEventListener('focus', refresh);
 }
 
-function bindWaConnectionActions(refreshStatus) {
+function bindWaConnectionActions(refreshStatus, control = {}) {
   const panel = document.getElementById('wahaHeaderStatus');
   let connecting = false;
   panel?.addEventListener('click', async (event) => {
     const logoutButton = event.target.closest?.('#wahaLogout');
     const qrButton = event.target.closest?.('#wahaQrAction');
     const button = logoutButton || qrButton;
-    if (!button || button.disabled || connecting) return;
+    if (!button || button.disabled || connecting || control.allowed?.() === false) return;
     const resultEl = document.getElementById('wahaPanelResult');
     button.disabled = true;
     connecting = true;
@@ -25376,28 +25437,36 @@ function bindWaConnectionActions(refreshStatus) {
         button.textContent = 'Menghubungkan...';
         button.setAttribute('aria-busy', 'true');
         if (resultEl) resultEl.innerHTML = '';
-        const result = await api('/api/wa-gateway/waha/recover', { method: 'POST', body: JSON.stringify({}), timeoutMs: 10000 });
+        const result = await api('/api/wa-gateway/waha/recover', { method: 'POST', headers: control.headers?.(), body: JSON.stringify({ prepare: control.preparing === true }), timeoutMs: 10000 });
+        if (result.setupToken) control.setToken?.(result.setupToken);
+        if (control.allowed?.() === false) {
+          await api('/api/wa-gateway/waha/cancel-setup', { method: 'POST', body: '{}' }).catch(() => {});
+          return;
+        }
         let recovery = result.recovery || {};
         const deadline = Date.now() + 240000;
         while (recovery.running && panel.isConnected && Date.now() < deadline) {
           await new Promise(resolve => setTimeout(resolve, 2000));
           if (!panel.isConnected) return;
           try {
-            const current = await api('/api/wa-gateway/waha/status', { timeoutMs: 10000 });
+            const current = await api('/api/wa-gateway/waha/status', { timeoutMs: 10000, headers: control.headers?.() });
             recovery = current.recovery || recovery;
-            if (panel.isConnected) panel.innerHTML = wahaStatusCard(current);
+            if (panel.isConnected) {
+              if (control.draw) control.draw(current);
+              else panel.innerHTML = wahaStatusCard(current);
+            }
           } catch (error) {
             recovery = error.payload?.recovery || recovery;
           }
         }
-        if (!panel.isConnected) return;
+        if (!panel.isConnected || control.allowed?.() === false) return;
         if (recovery.phase === 'connected') {
-          if (resultEl?.isConnected) resultEl.innerHTML = '<div class="notice positive"><strong>Whatsapp Gateway sudah Online.</strong></div>';
+          if (resultEl?.isConnected) resultEl.innerHTML = `<div class="notice positive"><strong>${control.preparing ? 'Terhubung. Klik Simpan untuk mengaktifkan gateway.' : 'WhatsApp sudah terhubung.'}</strong></div>`;
         } else if (recovery.phase === 'qr') {
           openWahaQrModal({}, async () => {
             await refreshStatus();
             await refreshTopWaStatus();
-          });
+          }, control);
         } else {
           const message = recovery.running ? 'Pemulihan masih berjalan. Silakan cek status kembali.'
             : recovery.retryAfterSeconds > 0 ? `Belum tersambung. Coba lagi dalam ${Math.ceil(recovery.retryAfterSeconds / 60)} menit.`

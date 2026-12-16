@@ -100,7 +100,7 @@ const { BoundedJsonCache } = require('./bounded-json-cache');
 const portalPolicy = require('./public-portal-policy');
 const wifiKuSpeedtest = require('./wifiku-speedtest');
 const { WhatsAppQueue, messagePriority } = require('./whatsapp-queue');
-const { createGatewayRecovery, restartLocalGateway } = require('./whatsapp-recovery');
+const { createGatewayRecovery, restartLocalGateway, createGatewaySetupAccess } = require('./whatsapp-recovery');
 const paymentPromise = require('./payment-promise');
 const { CACHE_MODE, DEFAULT_COLLECTOR_DAILY_BONUS_TIERS, createId, ensureShape, loadStore, peekStore, publicSettings, queryNormalizedPage, queryNormalizedRows, redisStatus, saveStore, STORAGE_MODE, STORE_PATH } = require('./store');
 
@@ -16909,6 +16909,27 @@ async function wahaStartSession(settings = {}, recoveryOptions = {}) {
   return request;
 }
 
+const waGatewaySetup = createGatewaySetupAccess();
+const waSetupOwner = req => auth.sessionFingerprint(auth.getSessionId(req));
+const waSetupToken = req => String(req.headers?.['x-wa-setup'] || '');
+const waConnectionSettings = data => ({
+  ...data.settings?.waGateway,
+  provider: 'waha',
+  baseUrl: wahaBaseUrl(data.settings?.waGateway || {})
+});
+function waSetupAllowed(req, data, settings = waConnectionSettings(data)) {
+  return auth.hasPermission(auth.requestUser(req, data, { refresh: false }), 'wa-gateway:manage')
+    && waGatewaySetup.allows(waSetupOwner(req), waSetupToken(req), settings);
+}
+
+function wahaQrHasImage(qr = {}) {
+  const text = String(qr.data || qr.image || qr.base64 || qr.value || qr.raw || '').replace(/^data:image\/[^;]+;base64,/, '').replace(/\s/g, '');
+  if (text.length > 1500000 || !/^[A-Za-z0-9+/=]+$/.test(text)) return false;
+  const bytes = Buffer.from(text, 'base64');
+  return bytes.length > 32 && (bytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))
+    || bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255);
+}
+
 const waGatewayRecovery = createGatewayRecovery({
   keyFor: settings => joinUrl(wahaBaseUrl(settings), wahaSessionName(settings)),
   getStatus: settings => wahaSessionStatus(settings, { timeoutMs: 2000 }),
@@ -16916,6 +16937,18 @@ const waGatewayRecovery = createGatewayRecovery({
   restartService: settings => restartLocalGateway(wahaBaseUrl(settings), execFileAsync),
   isConnected: wahaIsConnected,
   needsQr: wahaNeedsQr,
+  qrReady: async settings => {
+    const qr = await wahaQr(settings);
+    return qr.connected === true || wahaQrHasImage(qr);
+  },
+  authorize: async (settings, actor) => {
+    const data = await loadStore(), current = waConnectionSettings(data);
+    if (current.baseUrl !== wahaBaseUrl(settings) || wahaSessionName(current) !== wahaSessionName(settings)) return false;
+    if (actor.username === 'wa-auto-recovery' && !actor.request) return current.enabled === true;
+    const user = actor.request && auth.requestUser(actor.request, data, { refresh: false });
+    if (!user || !['wa-gateway:manage', 'wa-gateway:recover'].some(p => auth.hasPermission(user, p))) return false;
+    return current.enabled === true || waSetupAllowed(actor.request, data, current);
+  },
   onFinished: async (result, actor) => {
     await mutate(store => addActivity(store, 'settings', `Pemulihan Whatsapp Gateway oleh ${actor.name || actor.username || 'Pengguna'}: ${result.phase === 'connected' ? 'Online' : result.phase === 'qr' ? 'Perlu scan QR' : 'Belum berhasil'}`, {
       action: 'wa-gateway-recovery', actorId: actor.id, startedAt: result.startedAt,
@@ -22481,6 +22514,7 @@ async function handleApi(req, res, url) {
   if (method === 'POST' && pathname === '/api/auth/logout') {
     const sessionId = auth.getSessionId(req);
     const sessionKey = auth.sessionFingerprint(sessionId);
+    waGatewaySetup.revoke(sessionKey);
     const userId = auth.activeSessionBindings().get(sessionKey) || '';
     require('./olt-terminal').closeOwner(sessionKey);
     auth.destroySession(sessionId);
@@ -28007,15 +28041,26 @@ async function handleApi(req, res, url) {
     if (!authContext) return;
     const payload = await readBody(req);
     try {
-      const { data } = await mutate((store) => {
+      const { data } = await mutate(async (store) => {
         store.settings = store.settings || {};
+        const current = store.settings.waGateway || {};
+        const next = sanitizeWaGatewaySettings(payload.waGateway || payload, current);
+        if (JSON.stringify(next) === JSON.stringify(current)) return { changed: false };
+        if (next.enabled === true && current.enabled !== true) {
+          if (!waSetupAllowed(req, store)) throw new Error('Tautkan WhatsApp terlebih dahulu, lalu simpan pengaturan.');
+          const status = await wahaSessionStatus(waConnectionSettings(store), { timeoutMs: 3000 });
+          if (!wahaIsConnected(status)) throw new Error('WhatsApp belum terhubung. Scan QR terlebih dahulu.');
+          if (!waSetupAllowed(req, store)) throw new Error('Sesi penautan berakhir. Tautkan kembali sebelum menyimpan.');
+        }
         const cancelled = updateWaGatewaySettings(store, payload.waGateway || payload);
+        if (current.enabled !== store.settings.waGateway.enabled) waGatewaySetup.revoke(waSetupOwner(req));
         addActivity(store, 'settings', `Whatsapp Gateway diperbarui oleh ${authContext.user.name || authContext.user.username}`, {
           action: 'wa-gateway-update',
           cancelled,
           provider: store.settings.waGateway.provider
         });
-      });
+        return { changed: true };
+      }, { shouldPersist: result => result.changed });
       sendJson(res, 200, {
         ok: true,
         settings: publicWaGatewaySettings(data.settings.waGateway || {})
@@ -28065,18 +28110,27 @@ async function handleApi(req, res, url) {
       ? await requireAnyPermission(req, res, ['wa-gateway:manage', 'wa-gateway:recover'])
       : await requirePermission(req, res, 'wa-gateway:manage');
     if (!authContext) return;
-    const settings = {
-      ...(authContext.data.settings?.waGateway || {}),
-      provider: 'waha'
-    };
+    const settings = waConnectionSettings(authContext.data);
     try {
+      const prepared = waSetupAllowed(req, authContext.data, settings);
+      const enabled = settings.enabled === true;
+      if (method === 'POST' && pathname === '/api/wa-gateway/waha/cancel-setup') {
+        waGatewaySetup.revoke(waSetupOwner(req));
+        sendJson(res, 200, { ok: true });
+        return;
+      }
       if (method === 'GET' && pathname === '/api/wa-gateway/waha/status') {
+        if (!enabled && !prepared) {
+          sendJson(res, 200, { ok: true, enabled: false, status: { status: 'DISABLED' }, recovery: { running: false } });
+          return;
+        }
         const recovery = waGatewayRecovery.status(settings);
         const status = recovery.running
           ? (recovery.status || { status: 'STARTING' })
           : await wahaSessionStatusWithProfile(settings, { timeoutMs: 5000 });
         sendJson(res, 200, {
           ok: true,
+          enabled,
           session: wahaSessionName(settings),
           status,
           recovery
@@ -28084,11 +28138,23 @@ async function handleApi(req, res, url) {
         return;
       }
       if (method === 'POST' && pathname === '/api/wa-gateway/waha/recover') {
+        const payload = await readBody(req, 4096);
+        let setupToken;
+        if (!enabled && !prepared) {
+          if (payload.prepare !== true || !auth.hasPermission(authContext.user, 'wa-gateway:manage')) {
+            forbidden(res); return;
+          }
+          setupToken = waGatewaySetup.issue(waSetupOwner(req), settings);
+        }
+        const request = { headers: { cookie: req.headers.cookie, 'x-wa-setup': setupToken || waSetupToken(req) } };
         const recovery = waGatewayRecovery.start(settings, {
-          id: authContext.user.id, name: authContext.user.name, username: authContext.user.username
+          id: authContext.user.id, name: authContext.user.name, username: authContext.user.username, request
         });
-        sendJson(res, recovery.accepted ? 202 : 200, { ok: true, recovery });
+        sendJson(res, recovery.accepted ? 202 : 200, { ok: true, enabled, recovery, ...(setupToken ? { setupToken } : {}) });
         return;
+      }
+      if (!enabled && !prepared && ['start', 'qr'].some(action => pathname === '/api/wa-gateway/waha/' + action)) {
+        forbidden(res); return;
       }
       if (method === 'POST' && pathname === '/api/wa-gateway/waha/start') {
         const status = await wahaStartSession(settings);
@@ -28118,11 +28184,16 @@ async function handleApi(req, res, url) {
         return;
       }
       if (method === 'GET' && pathname === '/api/wa-gateway/waha/qr') {
+        if (waGatewayRecovery.status(settings).running) {
+          sendJson(res, 200, { ok: true, qr: { pending: true, message: 'Memulihkan koneksi WhatsApp...' } });
+          return;
+        }
         const qr = await wahaQr(settings);
         sendJson(res, 200, {
           ok: true,
           session: wahaSessionName(settings),
-          qr
+          qr: qr.connected === true || wahaQrHasImage(qr)
+            ? qr : { pending: true, status: qr.status, message: 'QR belum tersedia. Mencoba kembali...' }
         });
         return;
       }

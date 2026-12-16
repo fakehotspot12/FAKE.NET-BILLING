@@ -1,7 +1,7 @@
 {
   "name": "fakenet-billing",
-  "version": "4.8.6",
-  "releaseDate": "2026-12-15",
+  "version": "4.8.7",
+  "releaseDate": "2026-12-16",
   "description": "FAKE.NET Billing and Office ISP dan RT/RW Net solution",
   "main": "src/server.js",
   "scripts": {

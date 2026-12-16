@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const auth = require('../src/auth');
-const { createGatewayRecovery, restartLocalGateway } = require('../src/whatsapp-recovery');
+const { createGatewayRecovery, restartLocalGateway, createGatewaySetupAccess } = require('../src/whatsapp-recovery');
 const settings = { baseUrl: 'http://127.0.0.1:8895', sender: 'default' };
 
 function harness(initial = 'STARTING', overrides = {}) {
@@ -37,6 +37,64 @@ test('UI recovery never restarts an online or QR-ready gateway', async () => {
     assert.equal(state.sessionCalls + state.serviceCalls, 0);
     assert.equal(recovery.status(settings).retryAfterSeconds, 0);
   }
+});
+
+test('setup tokens expire, bind to the login and connection, and never enable the gateway', () => {
+  let now=0;
+  const setup=createGatewaySetupAccess({now:()=>now,ttlMs:100});
+  const config={enabled:false,...settings},before=structuredClone(config);
+  const token=setup.issue('owner',config);
+  assert(setup.allows('owner',token,config));
+  assert(!setup.allows('other',token,config));
+  assert(!setup.allows('owner','a'.repeat(43),config));
+  assert(!setup.allows('owner','é'.repeat(43),config));
+  assert(!setup.allows('owner',token,{...config,sender:'other'}));
+  assert(!setup.allows('owner',token,{...config,enabledSince:'new'}));
+  assert.deepEqual(config,before);
+  now=100;assert(!setup.allows('owner',token,config));
+  const next=setup.issue('owner',config);setup.revoke('owner');assert(!setup.allows('owner',next,config));
+});
+
+test('setup grants are memory-bounded and repeated setup invalidates the previous token', () => {
+  const setup=createGatewaySetupAccess();
+  const token=setup.issue('owner',settings),next=setup.issue('owner',settings);
+  assert(!setup.allows('owner',token,settings));assert(setup.allows('owner',next,settings));
+  for(let i=0;i<199;i++)setup.issue('user-'+i,settings);
+  assert.throws(()=>setup.issue('full',settings),/penuh/);
+});
+
+test('a QR status with an unavailable image escalates once and verifies the image after recovery', async () => {
+  let available=false;
+  const {state,recovery}=harness('SCAN_QR_CODE',{
+    qrReady:async()=>available,
+    restartService:async()=>{state.serviceCalls++;available=true;}
+  });
+  recovery.start(settings);
+  await recovery.waitForIdle(settings);
+  assert.equal(state.sessionCalls,1);assert.equal(state.serviceCalls,1);
+  assert.equal(recovery.status(settings).phase,'qr');
+  assert.equal(recovery.start(settings).phase,'cooldown');
+});
+
+test('an invalid QR never reports readiness and exits with a bounded failure', async () => {
+  const {state,recovery}=harness('SCAN_QR_CODE',{qrReady:async()=>false,restartService:async()=>{state.serviceCalls++;}});
+  recovery.start(settings);await recovery.waitForIdle(settings);
+  assert.equal(recovery.status(settings).phase,'failed');assert.equal(state.serviceCalls,1);
+});
+
+test('QR access errors do not restart the service', async () => {
+  const {state,recovery}=harness('SCAN_QR_CODE',{qrReady:async()=>{throw Object.assign(Error('private'),{status:403});}});
+  recovery.start(settings);await recovery.waitForIdle(settings);
+  assert.equal(recovery.status(settings).phase,'failed');assert.match(recovery.status(settings).error,/Akses gateway ditolak/);
+  assert.equal(state.serviceCalls+state.sessionCalls,0);
+});
+
+test('revoking setup or disabling the gateway cancels recovery before restarting services', async () => {
+  let checks=0;
+  const {state,recovery}=harness('STARTING',{authorize:async()=>++checks<3});
+  recovery.start(settings);await recovery.waitForIdle(settings);
+  assert.equal(recovery.status(settings).phase,'failed');
+  assert.match(recovery.status(settings).error,/dibatalkan/);assert.equal(state.serviceCalls,0);
 });
 
 test('UI recovery first reconnects session without restarting the service', async () => {

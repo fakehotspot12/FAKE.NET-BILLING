@@ -2,6 +2,16 @@
 
 Semua perubahan penting FAKE.NET Billing dicatat di file ini.
 
+## [4.8.7] - 2026-12-16
+
+### Fixed
+
+- Mengunci scan QR ketika gateway nonaktif. Penautan awal hanya menyiapkan koneksi; pengiriman baru aktif setelah WhatsApp tersambung dan pengaturan disimpan.
+- Membatasi izin penautan pada sesi login, hak akses, dan waktu berlaku. Permintaan scan atau aktivasi langsung tanpa izin ditolak.
+- Memastikan gambar QR tersedia sebelum pemulihan dinyatakan siap. Gateway yang macet dipulihkan bertahap dengan batas waktu dan jeda, tanpa menghapus sesi atau antrean.
+- Mengunci tombol Simpan saat tidak ada perubahan atau penyimpanan masih berlangsung. Permintaan identik tidak menambah aktivitas atau menulis ulang pengaturan.
+- Mempertahankan default gateway nonaktif pada instalasi baru. Putus koneksi sementara pada gateway aktif tidak membatalkan pesan yang menunggu.
+
 ## [4.8.6] - 2026-12-15
 
 ### Fixed
